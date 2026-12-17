@@ -1,8 +1,8 @@
-# Lab 04-B: YOLO26n Python 객체 탐지 파이프라인
+# Lab 04-B. YOLO26n Python 객체 탐지 파이프라인
 
 ## 실험 목적
 
-기존 YOLO26n 모델과 테스트 이미지로 단일 이미지 객체 탐지 파이프라인을 구현한다. 탐지 결과를 터미널, Bounding Box를 그린 이미지, JSON으로 확인하고 각 단계의 역할을 이해한다. 반복 벤치마크는 구현하지 않는다.
+기존 YOLO26n 모델과 테스트 이미지로 단일 이미지 객체 탐지 파이프라인을 구현한다. 탐지 결과를 터미널, Bounding Box를 그린 이미지, JSON으로 확인하고 각 단계의 역할을 이해한다.
 
 CLI GPU Smoke Test에 이어 [Python 코드](../src/yolo/inference.py)의 실제 GPU·CPU 단일 이미지 추론 검증을 완료했다. 장치 기록 오류 수정 후 GPU는 `cuda:0`, CPU는 `cpu`로 확인되었고, 양쪽 모두 Person 4개와 Bus 1개를 탐지하여 이미지·JSON을 저장했다. 이번 문서 갱신에서는 기존 결과 JSON만 읽었으며 추론을 재실행하지 않았다. CLI 기록과 Python 실행 결과는 구분한다.
 
@@ -20,7 +20,7 @@ CLI GPU Smoke Test에 이어 [Python 코드](../src/yolo/inference.py)의 실제
 | 기존 입력 | `.cache/samples/bus.jpg` |
 | 공통 실행 조건 | FP32, `imgsz=640`, `conf=0.25`, Batch Size=1, `rect=True` |
 
-의존성 및 GPU 환경 구성 기록은 [Lab 04-A](pytorch_yolo_setup.md)를 참고한다. 이번 작업에서는 기존 시스템과 `.venv`를 변경하지 않고, 패키지 설치·모델 다운로드·sudo·GPU 추론을 수행하지 않는다.
+의존성 및 GPU 환경 구성 기록은 [Lab 04-A](pytorch_inference.md)를 참고한다.
 
 ## 배경 지식
 
@@ -29,6 +29,16 @@ CLI GPU Smoke Test에 이어 [Python 코드](../src/yolo/inference.py)의 실제
 CLI는 `yolo predict` 명령에 인자를 전달하여 빠르게 동작을 확인하는 데 적합하다. Python API는 `YOLO(...).predict(...)`가 반환한 `Results`를 직접 다루므로 탐지 정보 출력, JSON 구성과 저장 위치를 코드로 제어할 수 있다. CLI 성공만으로 새 Python 코드의 저장·직렬화 동작까지 검증되는 것은 아니다.
 
 ### 추론 파이프라인
+
+```mermaid
+flowchart LR
+    image["Input Image"] --> preprocess["Preprocessing"]
+    preprocess --> model["YOLO26n"]
+    model --> postprocess["Postprocessing"]
+    postprocess --> boxes["Bounding Boxes"]
+    boxes --> json["JSON"]
+    boxes --> visualization["Visualization"]
+```
 
 1. 입력 파일과 인자를 검증하고 OpenCV로 이미지 한 장을 읽는다.
 2. 기존 로컬 `.pt` 모델을 로드한다.
@@ -95,7 +105,7 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
 
 ## 실행 방법
 
-다음은 실제 검증 조건과 결과 경로를 재현하는 **일반 SSH 터미널용 명령**이다. 프로젝트 루트에서 기존 가상환경을 사용한다. 이번 문서 갱신에서는 실행하지 않았다. 같은 출력 경로로 실행하면 기존 결과를 덮어쓰므로 기록을 보존하려면 다른 `--output`을 지정한다.
+프로젝트 루트의 일반 SSH 터미널에서 기존 가상환경으로 실행한다. 예시는 기존 실측 결과와 다른 출력 경로를 사용한다. 같은 경로로 재실행하면 출력 파일을 덮어쓰므로 실행마다 새 `--output`을 지정한다.
 
 ```bash
 # 인자 확인: 모델 로드 및 추론 없음
@@ -106,14 +116,14 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
   --model models/yolo26n.pt \
   --source .cache/samples/bus.jpg \
   --device 0 --imgsz 640 --conf 0.25 \
-  --output .cache/runs/yolo26n_device_check_gpu
+  --output .cache/runs/yolo26n_reproduction_gpu
 
 # CPU: 같은 모델·이미지·정밀도·입력 크기·임계값·배치 크기
 .venv/bin/python -B src/yolo/inference.py \
   --model models/yolo26n.pt \
   --source .cache/samples/bus.jpg \
   --device cpu --imgsz 640 --conf 0.25 \
-  --output .cache/runs/yolo26n_device_check_cpu
+  --output .cache/runs/yolo26n_reproduction_cpu
 
 # 기존 결과 확인: 추론 없음
 .venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_gpu/detections.json
@@ -122,12 +132,11 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
 
 FP32와 Batch Size=1은 코드의 `quantize=32`, `batch=1`로 고정되어 있다. JSON의 `device_requested`와 `device`로 요청·실제 장치를 구분한다.
 
-## 이번 작업의 검증
+## 검증 근거
 
-- 기존 GPU·CPU `detections.json`을 표준 라이브러리로 읽어 실제 장치, 공통 입력·설정, 탐지 클래스·개수, 단계별 시간과 비교 수치를 대조했다. 모델을 로드하거나 추론을 실행하지 않았다.
-- 두 출력 디렉터리에서 `annotated.jpg`와 `detections.json`의 존재를 확인했다. 이미지 저장 성공 및 `half` Deprecated 경고 미발생은 사용자의 실제 실행 확인 기록이며, JSON만으로 경고 여부나 이미지의 시각적 정확성을 판정하지 않는다.
-- `git diff --check`를 통과했다. README와 이 문서만 변경했으며 추론 코드·실행 환경·기존 결과 파일을 변경하지 않았다. 반복 벤치마크 코드는 작성하지 않았다.
-- 기존 코드 검증에서는 Python 문법·`--help`, 프로젝트 루트 기준 경로 해석, Git 제외 규칙, 장치 기록 대역 검사를 통과했다. 이는 아래 실제 GPU·CPU 실행 기록과 별도의 검증이다.
+- GPU·CPU `detections.json`에서 장치, 공통 입력·설정, 탐지 클래스·개수, 단계별 시간을 대조했다. 두 `annotated.jpg` 모두 810 × 1080 JPEG로 확인했다.
+- 이미지 저장 성공과 `half` Deprecated 경고 미발생은 사용자의 실행 기록에 근거한다. Bounding Box의 시각적 정확도와 원본 터미널 로그는 미검증이다.
+- Python 문법, `--help`, 프로젝트 루트 기준 경로 해석, Git 제외 규칙 및 장치 기록 대역 검사는 구현 단계에서 별도로 수행했다.
 
 ## 실제 CLI Smoke Test 결과
 
@@ -223,16 +232,15 @@ Python 코드에서는 프로젝트 내부의 출력 경로를 먼저 절대 경
 
 ## 현재 실험의 한계
 
-- 수정된 Python 코드의 실제 GPU·CPU 추론, 장치 기록, 이미지·JSON 저장 및 경고 해소는 사용자 확인 완료다. 이번 작업에서 JSON 수치를 대조했으나 이미지의 시각적 내용이나 원본 실행 로그는 별도로 검증하지 않았다.
-- 단일 이미지·장치별 단일 실행이다. 정답 주석을 이용한 정확도 평가, 반복·워밍업 조건 통제, 실제 End-to-End 측정, 자원 사용량 및 전처리·후처리 프로파일링은 미완료다.
-- Lab 04-C의 CPU/GPU 반복 벤치마크는 미완료이며 코드를 아직 작성하지 않았다. 평균·분산·백분위 지연 시간과 지속 처리량은 확인하지 않았다.
+- 단일 이미지·장치별 단일 실행이다. 정답 주석을 이용한 정확도 평가, 반복·워밍업 조건 통제, 영상 End-to-End 측정과 실행 중 자원 관측, 개별 Kernel 프로파일링의 범위 밖이다.
+- 반복 지연 시간, FP32 정책 및 실제 입력 Tensor의 Shape·dtype·장치 검증은 [Lab 04-C](yolo_benchmark.md)에서 다룬다.
 - `imgsz` 설정과 실제 Tensor 크기는 구분해야 하며 JSON에는 설정값만 기록한다.
 - 사용자 지정 `.pt` 모델은 현재 YOLO26n과 호환되는 객체 탐지 모델을 전제로 한다. 임의 모델·비영문 라벨·다른 체크포인트의 동작은 미검증이다.
 - 결과는 고정 파일명으로 덮어쓴다. 실행을 보존하려면 다른 `--output` 경로를 지정해야 한다.
 
 ## 참고 자료
 
-- [Lab 04-A: 환경 구성](pytorch_yolo_setup.md)
+- [Lab 04-A: 환경 구성](pytorch_inference.md)
 - [Python 파이프라인 소스](../src/yolo/inference.py)
 - 실제 결과 JSON: `.cache/runs/yolo26n_device_check_gpu/detections.json`, `.cache/runs/yolo26n_device_check_cpu/detections.json` (로컬 보관, Git 제외)
 - 로컬 API 확인 대상: `.venv/lib/python3.10/site-packages/ultralytics/engine/results.py`, `engine/model.py`, `engine/predictor.py`, `cfg/__init__.py`, `nn/autobackend.py`

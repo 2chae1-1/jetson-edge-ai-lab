@@ -1,6 +1,8 @@
-# Docker 기반 CUDA GPU 연동
+# Lab 03. Docker GPU Integration
 
-Step 4는 사용자가 일반 SSH 터미널에서 실제 GPU 연산을 검증하여 완료했다. 아래 완료 기록은 사용자가 제공한 결과이며, 이번 스크립트·문서 작성 중에는 GPU 실행을 하지 않았다.
+## 실험 목적
+
+Jetson에서 NVIDIA Container Runtime으로 GPU 접근을 구성하고, [Lab 02](cuda_basics.md)에서 검증한 바이너리를 컨테이너 안에서 실행해 결과를 대조한다. 사용자가 일반 SSH 터미널에서 실제 GPU 연산을 검증한 기록에 근거한다.
 
 ## Docker를 사용하는 이유
 
@@ -101,7 +103,7 @@ docker run --rm --pull=never \
 
 ## 실제 검증 결과 및 Native CUDA와의 비교
 
-사용자가 제공한 Step 4 검증 결과는 다음과 같다.
+사용자가 제공한 컨테이너 실행 결과는 다음과 같다.
 
 - Docker 버전: `28.2.2`
 - NVIDIA Container Runtime 등록 확인
@@ -109,7 +111,7 @@ docker run --rm --pull=never \
 - 이미지 크기: `2.09GB`
 - 실행 후 `docker ps -a` 확인 결과: 남은 컨테이너 없음
 
-| 확인 항목 | 네이티브 CUDA (Step 3) | Docker CUDA (Step 4) |
+| 확인 항목 | 네이티브 CUDA (Lab 02) | Docker CUDA (Lab 03) |
 | --- | --- | --- |
 | 실행 환경 | VSCode 일반 SSH 터미널의 호스트 | 일반 SSH 터미널에서 실행한 컨테이너 |
 | CUDA 런타임 | 12.6 (12060) | 12.6 (12060) |
@@ -137,3 +139,7 @@ docker info --format '{{.DockerRootDir}}'
 ```
 
 이번 실습에서 이미 사용한 2.09GB 이미지는 프로젝트 외부 저장 예외에 해당한다. 기존 이미지의 검증 결과만 기록하며 새 다운로드나 저장소 이전은 수행하지 않는다. 향후 이미지 다운로드나 프로젝트 외부 저장이 필요하면 AGENTS.md에 따라 먼저 명시적 승인을 받아야 한다. `--rm`은 컨테이너만 삭제하므로 이미지와 Docker 관리 데이터의 저장 공간은 남는다.
+
+## 다음 Lab
+
+[Lab 04](labs/lab-04-yolo26n/README.md)에서는 Jetson의 프로젝트 가상환경에 PyTorch를 구성하고 CUDA 추론을 검증한다.
