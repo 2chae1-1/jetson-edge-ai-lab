@@ -89,7 +89,7 @@ def main() -> None:
         device=args.device,
         imgsz=args.imgsz,
         conf=args.conf,
-        half=False,
+        quantize=32,
         batch=1,
         rect=True,
         show=False,
@@ -98,7 +98,16 @@ def main() -> None:
         project=str(args.output.parent),
         name=args.output.name,
         exist_ok=True,
-    )[0].cpu()
+    )[0]
+    # 이 버전은 추론용 모델을 복제하므로 원본 model.device를 사용하지 않는다.
+    actual_device = str(model.predictor.device)
+    expected_device = "cpu" if args.device == "cpu" else f"cuda:{int(args.device)}"
+    if actual_device != expected_device:
+        raise SystemExit(
+            f"오류: 요청 장치={args.device} ({expected_device}), 실제 추론 장치={actual_device}. "
+            "장치가 일치하지 않아 결과를 저장하지 않습니다."
+        )
+    result = result.cpu()
 
     detections = []
     if result.boxes is not None:
@@ -112,7 +121,6 @@ def main() -> None:
             })
 
     speed = {key: float(result.speed[key]) for key in ("preprocess", "inference", "postprocess")}
-    actual_device = str(model.device)
     report = {
         "model": str(args.model),
         "source": str(args.source),
