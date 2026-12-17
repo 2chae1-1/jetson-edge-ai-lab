@@ -1,0 +1,46 @@
+# Local credentials and tool state
+/.aws/
+/.agents/
+/.codex/
+.env
+.env.*
+!.env.example
+credentials.json
+service-account*.json
+*.pem
+*.key
+
+# Python environments, caches, and build output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local weights and compiled model artifacts
+/models/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+*.timing.cache
+*.safetensors
+*.gguf
+*.ckpt
+
+# Local datasets and generated experiment output
+/data/
+/datasets/
+/logs/
+/results/
+*.log
