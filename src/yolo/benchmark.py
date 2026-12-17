@@ -26,12 +26,18 @@ def parse_args(argv=None):
     parser.add_argument("--model", default="models/yolo26n.pt", help="로컬 .pt 모델")
     parser.add_argument("--source", default=".cache/samples/bus.jpg", help="로컬 입력 이미지")
     parser.add_argument("--device", default="0", help="CUDA GPU 번호 또는 cpu")
+    parser.add_argument("--precision-policy", choices=("ieee", "cudnn-conv-tf32"), default="ieee",
+                        help="FP32 연산 정책; TF32는 CUDA cuDNN Convolution에만 허용")
+    parser.add_argument("--threads", type=int, default=5, help="PyTorch Intra-op 스레드 수")
+    parser.add_argument("--interop-threads", type=int, default=6, help="PyTorch Inter-op 스레드 수")
     parser.add_argument("--imgsz", type=int, default=640, help="입력 크기 설정값")
     parser.add_argument("--conf", type=float, default=0.25, help="Confidence 임계값")
     parser.add_argument("--warmup", type=int, default=10, help="최초 predict 이후 추가 준비 횟수")
     parser.add_argument("--iterations", type=int, default=100, help="통계에 포함할 반복 횟수")
     parser.add_argument("--output", help="프로젝트 내부 출력 디렉터리; 기본값은 장치별 경로")
     args = parser.parse_args(argv)
+    if args.threads <= 0 or args.interop_threads <= 0:
+        parser.error("--threads와 --interop-threads는 양의 정수여야 합니다.")
     if args.imgsz <= 0 or args.iterations <= 0 or args.warmup < 0:
         parser.error("--imgsz와 --iterations는 양수, --warmup은 0 이상의 정수여야 합니다.")
     if not 0 <= args.conf <= 1:
@@ -39,8 +45,12 @@ def parse_args(argv=None):
     args.device = args.device.lower()
     if args.device != "cpu" and not (args.device.isascii() and args.device.isdecimal()):
         parser.error("--device는 CUDA GPU 번호(예: 0) 또는 cpu여야 합니다.")
+    if args.device == "cpu" and args.precision_policy != "ieee":
+        parser.error("CPU는 --precision-policy ieee만 지원합니다. TF32 정책은 CUDA 전용입니다.")
     if args.output is None:
-        suffix = "cpu" if args.device == "cpu" else "gpu"
+        suffix = "cpu_controlled" if args.device == "cpu" else (
+            "gpu_ieee" if args.precision_policy == "ieee" else "gpu_cudnn_tf32"
+        )
         args.output = f".cache/benchmarks/yolo26n_{suffix}"
     for name in ("model", "source", "output"):
         setattr(args, name, resolve_path(getattr(args, name)))
@@ -61,7 +71,37 @@ def parse_args(argv=None):
             parser.error(f"출력 파일 경로가 일반 파일이 아닙니다: {target}")
         if target.exists() and any(os.path.samefile(target, p) for p in (args.model, args.source)):
             parser.error(f"입력 파일의 하드 링크를 덮어쓸 수 없습니다: {target}")
+        if target.exists():
+            parser.error(f"기존 결과를 덮어쓰지 않습니다: {target}. 새로운 --output을 지정하세요.")
     return args
+
+
+def precision_backends(torch):
+    """기존 TF32 API와 혼용하지 않고 다섯 가지 새 API만 사용한다."""
+    return {
+        "global": torch.backends,
+        "cuda.matmul": torch.backends.cuda.matmul,
+        "cudnn": torch.backends.cudnn,
+        "cudnn.conv": torch.backends.cudnn.conv,
+        "cudnn.rnn": torch.backends.cudnn.rnn,
+    }
+
+
+def verify_runtime_settings(torch, args):
+    """요청 정책과 실제 Getter가 다르면 측정 및 결과 저장을 중단한다."""
+    actual_threads = (torch.get_num_threads(), torch.get_num_interop_threads())
+    if actual_threads != (args.threads, args.interop_threads):
+        raise SystemExit(
+            f"오류: PyTorch 스레드 불일치: 요청 Intra/Inter-op={(args.threads, args.interop_threads)}, "
+            f"실제={actual_threads}"
+        )
+    actual = {name: backend.fp32_precision for name, backend in precision_backends(torch).items()}
+    expected = {name: "ieee" for name in actual}
+    if args.precision_policy == "cudnn-conv-tf32":
+        expected["cudnn.conv"] = "tf32"
+    if actual != expected:
+        raise SystemExit(f"오류: FP32 Precision Policy 불일치: 요청={expected}, 실제={actual}")
+    return actual
 
 
 def latency_statistics(values):
@@ -113,10 +153,24 @@ def main():
     })
     sys.dont_write_bytecode = True
 
-    import cv2
     import torch
+
+    # Inter-op은 다른 패키지 import와 모델 생성·병렬 연산 전에 한 번만 설정한다.
+    try:
+        torch.set_num_interop_threads(args.interop_threads)
+        torch.set_num_threads(args.threads)
+        for name, backend in precision_backends(torch).items():
+            backend.fp32_precision = (
+                "tf32" if name == "cudnn.conv" and args.precision_policy == "cudnn-conv-tf32" else "ieee"
+            )
+        verify_runtime_settings(torch, args)
+    except (AttributeError, RuntimeError, ValueError) as error:
+        raise SystemExit(f"오류: PyTorch 스레드/정밀도 설정 실패: {error}") from error
+
+    import cv2
     import ultralytics
 
+    verify_runtime_settings(torch, args)
     started_at = datetime.now(timezone.utc).isoformat()
     image = cv2.imread(str(args.source))
     if image is None:
@@ -144,11 +198,24 @@ def main():
     handles = []
 
     def observe_input(module, inputs):
+        verify_runtime_settings(torch, args)
         tensor = inputs[0]
+        if str(tensor.device) != expected_device or tensor.dtype != torch.float32:
+            raise SystemExit(f"오류: 실제 추론 입력은 {expected_device}의 FP32 Tensor여야 합니다.")
+        if any(p.is_floating_point() and p.dtype != torch.float32 for p in module.parameters()):
+            raise SystemExit("오류: 실제 추론 모델의 부동소수점 파라미터가 FP32가 아닙니다.")
         tensor_input.update(shape=list(tensor.shape), dtype=str(tensor.dtype), device=str(tensor.device))
         handles[0].remove()
 
     def attach_observer(predictor):
+        # select_device()의 Intra-op 재설정을 최초 내부 warmup·추론 전에 복원한다.
+        if torch.get_num_threads() != args.threads:
+            print(f"select_device 이후 Intra-op 재적용: {torch.get_num_threads()} → {args.threads}")
+            try:
+                torch.set_num_threads(args.threads)
+            except (RuntimeError, ValueError) as error:
+                raise SystemExit(f"오류: select_device 이후 스레드 설정 실패: {error}") from error
+        verify_runtime_settings(torch, args)
         handles.append(predictor.model.register_forward_pre_hook(observe_input))
 
     model.add_callback("on_predict_start", attach_observer)
@@ -163,6 +230,7 @@ def main():
         raise SystemExit(f"오류: 요청 장치={expected_device}, 실제 장치={actual_device}. 결과를 저장하지 않습니다.")
     if tensor_input["device"] != expected_device or tensor_input["dtype"] != "torch.float32":
         raise SystemExit(f"오류: 실제 입력 Tensor 장치 또는 FP32 검증 실패: {tensor_input}")
+    verify_runtime_settings(torch, args)
     del first_result
 
     for _ in range(args.warmup):
@@ -184,6 +252,7 @@ def main():
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             packages[name] = None
+    fp32_precision_settings = verify_runtime_settings(torch, args)
     report = {
         "started_at_utc": started_at,
         "command": [sys.executable, *sys.argv],
@@ -194,13 +263,21 @@ def main():
             "gpu_name": torch.cuda.get_device_name(actual_device) if actual_device != "cpu" else None,
             "torch_num_threads": torch.get_num_threads(), "torch_num_interop_threads": torch.get_num_interop_threads(),
             "cudnn_benchmark": torch.backends.cudnn.benchmark,
-            "cuda_matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
-            "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
+            "fp32_precision_settings": fp32_precision_settings,
+            "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
+            "thread_environment": {name: os.environ.get(name) for name in (
+                "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                "OMP_DYNAMIC", "OMP_PROC_BIND", "OMP_PLACES",
+            )},
+            "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+            "cpu_logical_core_count": os.cpu_count(),
             "power_mode_clocks_temperature": "미측정",
         },
         "settings": {
             "model": str(args.model), "source": str(args.source), "output": str(args.output),
             "device_requested": args.device, "device": actual_device, "precision": "FP32", "quantize": 32,
+            "precision_policy": args.precision_policy,
+            "threads_requested": args.threads, "interop_threads_requested": args.interop_threads,
             "imgsz": args.imgsz, "rect": False, "conf": args.conf, "batch": 1,
             "warmup": args.warmup, "iterations": args.iterations,
             "original_image_shape_hwc": list(image.shape), "tensor_input": tensor_input,
@@ -222,16 +299,15 @@ def main():
         },
     }
     args.output.mkdir(parents=True, exist_ok=True)
-    with (args.output / "measurements.csv").open("w", newline="", encoding="utf-8") as file:
+    with (args.output / "measurements.csv").open("x", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=["iteration", *METRICS, "detections"])
         writer.writeheader()
         writer.writerows(measurements)
-    (args.output / "summary.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    with (args.output / "summary.json").open("x", encoding="utf-8") as file:
+        file.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     print(f"실제 장치: {actual_device}, 입력 Tensor: {tensor_input}, 반복: {args.iterations}")
     print(f"평균 predict Wall-clock: {stats['wall_clock_ms']['mean']:.3f} ms")
-    print(f"측정 CSV 및 요약 JSON 저장: {args.output} (동일 파일명 덮어쓰기)")
+    print(f"측정 CSV 및 요약 JSON 저장: {args.output} (기존 결과 덮어쓰기 금지)")
 
 
 if __name__ == "__main__":
