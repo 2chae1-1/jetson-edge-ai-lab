@@ -34,20 +34,19 @@ NVIDIA Jetson에서 GPU 가속, AI 모델 배포와 추론 최적화를 학습�
 | Step 3: 네이티브 CUDA GPU 연산 | CUDA 런타임 12.6 (12060), Orin GPU, 컴퓨트 기능 8.7 확인. 벡터 덧셈 1,025개 결과가 CPU 계산과 모두 일치 | [CUDA 실험 문서](docs/cuda_basics.md), [CUDA 소스](src/cuda/vector_add.cu) |
 | Step 4: Docker 기반 CUDA GPU 연동 | Docker 28.2.2, NVIDIA Container Runtime 등록 확인. `nvcr.io/nvidia/l4t-cuda:12.6.11-runtime` 이미지(2.09GB)에서 같은 GPU·런타임과 1,025개 결과 일치 확인. 실행 후 남은 컨테이너 없음 | [Docker 실험 문서](docs/docker_basics.md), [실행 스크립트](scripts/run_cuda_docker.sh) |
 | Lab 04-A: PyTorch 및 YOLO26n 추론 환경 구성 | PyTorch 2.8.0, Torchvision 0.23.0, CUDA 12.6, CUDA Available=True, Orin 확인. NumPy → PyTorch → CUDA 행렬 곱셈 → NumPy 변환 PASS, pip check 통과, YOLO26n 모델 다운로드 성공 | [환경 구성 문서](docs/pytorch_yolo_setup.md), [재현 스크립트](scripts/setup_yolo_env.sh), [주요 의존성 명세](requirements/yolo-jetson.txt) |
-| Lab 04-B: CLI GPU Smoke Test | YOLO26n, CUDA:0 (Orin)에서 4 persons, 1 bus 탐지. 단일 실행의 전처리 39.9 ms, 추론 28.6 ms, 후처리 23.1 ms 확인 | [추론 실험 문서](docs/yolo_inference.md) |
+| Lab 04-B: Python 단일 이미지 객체 탐지 | 구현·GPU/CPU 실행 검증 완료. YOLO26n FP32, 실제 장치 `cuda:0` / `cpu`, 양쪽 모두 Person 4개·Bus 1개 탐지 및 이미지·JSON 저장 성공. 추론 28.379 / 339.445 ms, 단일 실행 Inference Speedup 약 11.96배. 장치 기록 수정 및 `half` Deprecated 경고 해소 확인 | [추론 실험 문서](docs/yolo_inference.md), [Python 코드](src/yolo/inference.py) |
 
 Docker의 수동 GPU 실행은 `sudo docker run`으로 성공했다. 일반 사용자 `linux`는 `docker` 그룹에 속하지 않아 소켓 접근 권한 오류가 발생했다. 실행 스크립트는 기본적으로 일반 사용자 권한을 사용하며, 사용자가 `--sudo`를 명시한 경우에만 Docker 명령에 sudo를 적용한다. 변경된 스크립트 자체의 실제 GPU 실행은 아직 확인하지 않았다.
 
-Lab 04-A 환경 구성과 Lab 04-B의 CLI GPU Smoke Test는 완료했다. [Python 단일 이미지 추론 코드](src/yolo/inference.py)는 구현했으며, 실제 Python 추론 실행과 이미지·JSON 저장 검증은 미완료다. CPU/GPU 반복 벤치마크도 미완료이며 CLI의 단일 단계별 시간을 실제 End-to-End 성능으로 해석하지 않는다. 새 환경 재현 스크립트의 실제 설치 실행도 미검증이며, 기존 `.venv`가 있으면 변경 없이 중단하도록 작성했다.
+Lab 04-A 환경 구성과 Lab 04-B Python 단일 이미지 추론의 구현·실행 검증을 완료했다. GPU·CPU 결과 JSON으로 동일 입력·설정과 탐지 결과를 대조했다. 단계별 합산 기준 Speedup은 약 4.70배이며, 합산 시간은 실제 End-to-End Latency가 아니다. GPU/CPU Inference-only FPS 약 35.24 / 2.95는 단일 측정값의 환산 수치로 실제 영상 처리 FPS가 아니다. 자세한 측정 조건, 반올림 기준과 수치 차이는 [Lab 04-B 문서](docs/yolo_inference.md)에 기록했다.
 
-현재 완료 기록은 GPU 연산의 정확성, 컨테이너 연동, PyTorch 환경 구성 및 CLI 단일 탐지를 확인한 결과다. 반복 실행의 지연 시간, 처리량, 메모리 사용량 등의 성능 비교는 아직 측정하지 않았다. 샌드박스의 GPU 접근 실패와 일반 SSH 터미널의 성공 기록은 CUDA 실험 문서에 구분해 기록되어 있다.
+Lab 04-C CPU/GPU 반복 벤치마크는 미완료이며 반복 코드는 아직 작성하지 않았다. 반복 지연 시간·처리량·자원 사용량은 측정하지 않았다. Lab 04-A의 새 환경 재현 스크립트도 실제 설치 실행은 미검증이며, 기존 `.venv`가 있으면 변경 없이 중단하도록 작성했다. 샌드박스의 GPU 접근 실패와 일반 SSH 터미널의 성공 기록은 CUDA 실험 문서에 구분해 기록되어 있다.
 
 ## 예정된 실험
 
 다음 항목은 실험 계획이며 구현 완료나 성능 검증을 의미하지 않는다.
 
-- [ ] Python YOLO26n 파이프라인의 실제 추론 및 이미지·JSON 저장 검증
-- [ ] CPU/GPU 반복 벤치마크 및 실제 End-to-End 지연 시간 측정
+- [ ] Lab 04-C: CPU/GPU 반복 벤치마크 및 실제 End-to-End 지연 시간 측정
 - [ ] TensorRT 추론 엔진 변환 및 동일 조건에서 지연 시간·처리량 비교
 - [ ] 모델 경량화 및 정밀도 변경에 따른 정확도·자원 사용량 비교
 - [ ] CPU·GPU·메모리 등 하드웨어 자원 사용량과 성능 측정

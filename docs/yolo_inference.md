@@ -4,7 +4,7 @@
 
 기존 YOLO26n 모델과 테스트 이미지로 단일 이미지 객체 탐지 파이프라인을 구현한다. 탐지 결과를 터미널, Bounding Box를 그린 이미지, JSON으로 확인하고 각 단계의 역할을 이해한다. 반복 벤치마크는 구현하지 않는다.
 
-사용자가 제공한 CLI GPU Smoke Test는 성공했다. [Python 코드](../src/yolo/inference.py)도 탐지 및 이미지·JSON 저장은 확인했지만 실행 장치 기록 오류가 발견되었다. 장치 기록을 수정한 코드의 실제 실행은 아직 미검증이다. 아래 CLI 수치를 Python 코드의 실행 결과로 해석하지 않는다.
+CLI GPU Smoke Test에 이어 [Python 코드](../src/yolo/inference.py)의 실제 GPU·CPU 단일 이미지 추론 검증을 완료했다. 장치 기록 오류 수정 후 GPU는 `cuda:0`, CPU는 `cpu`로 확인되었고, 양쪽 모두 Person 4개와 Bus 1개를 탐지하여 이미지·JSON을 저장했다. 이번 문서 갱신에서는 기존 결과 JSON만 읽었으며 추론을 재실행하지 않았다. CLI 기록과 Python 실행 결과는 구분한다.
 
 ## 실험 환경
 
@@ -18,6 +18,7 @@
 | OpenCV Headless | 4.11.0.86 |
 | 기존 모델 | `models/yolo26n.pt` |
 | 기존 입력 | `.cache/samples/bus.jpg` |
+| 공통 실행 조건 | FP32, `imgsz=640`, `conf=0.25`, Batch Size=1, `rect=True` |
 
 의존성 및 GPU 환경 구성 기록은 [Lab 04-A](pytorch_yolo_setup.md)를 참고한다. 이번 작업에서는 기존 시스템과 `.venv`를 변경하지 않고, 패키지 설치·모델 다운로드·sudo·GPU 추론을 수행하지 않는다.
 
@@ -46,7 +47,7 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
 
 ### Results 객체
 
-현재 설치된 Ultralytics 소스의 `engine/results.py`와 `engine/model.py`를 읽어 API를 확인했다. GPU 실행으로 확인한 것은 아니다.
+설치된 Ultralytics 소스의 `engine/results.py`와 `engine/model.py`를 읽어 API를 확인했다. 아래 실제 Python 실행에서는 탐지 정보와 단계별 시간이 JSON으로 저장되었다.
 
 | 속성·메서드 | 사용 목적 |
 | --- | --- |
@@ -94,36 +95,39 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
 
 ## 실행 방법
 
-다음은 **일반 SSH 터미널에서 사용자가 수행할 검증 명령**이다. 프로젝트 루트에서 기존 가상환경을 사용한다. Codex 샌드박스에서는 GPU 추론을 실행하지 않는다.
+다음은 실제 검증 조건과 결과 경로를 재현하는 **일반 SSH 터미널용 명령**이다. 프로젝트 루트에서 기존 가상환경을 사용한다. 이번 문서 갱신에서는 실행하지 않았다. 같은 출력 경로로 실행하면 기존 결과를 덮어쓰므로 기록을 보존하려면 다른 `--output`을 지정한다.
 
 ```bash
 # 인자 확인: 모델 로드 및 추론 없음
 .venv/bin/python -B src/yolo/inference.py --help
 
-# 기본값: 기존 YOLO26n 모델과 bus.jpg, CUDA GPU 0, FP32
-.venv/bin/python -B src/yolo/inference.py
+# GPU: YOLO26n, bus.jpg, CUDA GPU 0, FP32, Batch Size=1
+.venv/bin/python -B src/yolo/inference.py \
+  --model models/yolo26n.pt \
+  --source .cache/samples/bus.jpg \
+  --device 0 --imgsz 640 --conf 0.25 \
+  --output .cache/runs/yolo26n_device_check_gpu
 
-# 명시적인 사용자 인자 및 CPU 실행 예시
+# CPU: 같은 모델·이미지·정밀도·입력 크기·임계값·배치 크기
 .venv/bin/python -B src/yolo/inference.py \
   --model models/yolo26n.pt \
   --source .cache/samples/bus.jpg \
   --device cpu --imgsz 640 --conf 0.25 \
-  --output .cache/runs/yolo26n_python_cpu
+  --output .cache/runs/yolo26n_device_check_cpu
 
-# 기본 GPU 실행 후 결과 확인
-ls -l .cache/runs/yolo26n_python/annotated.jpg
-.venv/bin/python -B -m json.tool .cache/runs/yolo26n_python/detections.json
+# 기존 결과 확인: 추론 없음
+.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_gpu/detections.json
+.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_cpu/detections.json
 ```
 
-검증 시 JSON의 `device`가 `cuda:0`인지, 이미지와 JSON의 탐지 내용이 대응하는지 확인한다. CPU 예시는 동작 확인용이며 비교 벤치마크가 아니다.
+FP32와 Batch Size=1은 코드의 `quantize=32`, `batch=1`로 고정되어 있다. JSON의 `device_requested`와 `device`로 요청·실제 장치를 구분한다.
 
 ## 이번 작업의 검증
 
-- `ast.parse`를 이용한 Python 문법 검사와 `--help` 실행을 통과했다. 바이트코드 캐시를 만들지 않도록 `-B`를 사용했다.
-- 추론 없이 기본 인자를 해석하여 모델·입력·출력이 프로젝트 루트 기준 절대 경로인지 확인했다. 이 과정에서 Ultralytics를 import하지 않았음을 확인했다.
-- `git diff --check`가 통과했다. `git check-ignore -v`로 모델, 입력 샘플, Python 출력 이미지·JSON 및 기존 CLI 결과가 제외됨을 확인했다. 기존 `.gitignore`로 충분하여 변경하지 않았다.
-- 작업 전후 `.venv` 파일의 크기·수정 시각·모드로 만든 메타데이터 지문과 주요 패키지 버전이 같았다. `.venv/pyvenv.cfg`, 모델 및 테스트 이미지의 SHA-256도 같았다.
-- 코드 작성·수정 중 시스템 변경 명령, 패키지 설치, 모델 다운로드 및 실제 CPU·GPU 추론은 실행하지 않았다. 이후 사용자가 확인한 기존 Python 실행의 탐지·저장 결과와 장치 기록 문제는 아래에 별도로 기록한다.
+- 기존 GPU·CPU `detections.json`을 표준 라이브러리로 읽어 실제 장치, 공통 입력·설정, 탐지 클래스·개수, 단계별 시간과 비교 수치를 대조했다. 모델을 로드하거나 추론을 실행하지 않았다.
+- 두 출력 디렉터리에서 `annotated.jpg`와 `detections.json`의 존재를 확인했다. 이미지 저장 성공 및 `half` Deprecated 경고 미발생은 사용자의 실제 실행 확인 기록이며, JSON만으로 경고 여부나 이미지의 시각적 정확성을 판정하지 않는다.
+- `git diff --check`를 통과했다. README와 이 문서만 변경했으며 추론 코드·실행 환경·기존 결과 파일을 변경하지 않았다. 반복 벤치마크 코드는 작성하지 않았다.
+- 기존 코드 검증에서는 Python 문법·`--help`, 프로젝트 루트 기준 경로 해석, Git 제외 규칙, 장치 기록 대역 검사를 통과했다. 이는 아래 실제 GPU·CPU 실행 기록과 별도의 검증이다.
 
 ## 실제 CLI Smoke Test 결과
 
@@ -144,48 +148,84 @@ ls -l .cache/runs/yolo26n_python/annotated.jpg
 | 후처리 | 23.1 ms |
 | 단계별 시간 합계 | 91.6 ms |
 
-실제 CLI 결과 이미지 경로는 `runs/detect/.cache/runs/yolo26n_gpu_smoke/bus.jpg`다. 이 성공 기록은 Python 파이프라인 실행 성공을 의미하지 않는다.
+실제 CLI 결과 이미지 경로는 `runs/detect/.cache/runs/yolo26n_gpu_smoke/bus.jpg`다. CLI 검증 기록이며 아래 Python 측정값과 혼합하지 않는다.
+
+## 실제 Python GPU·CPU 실행 결과
+
+사용자가 실제 실행·저장 성공과 경고 해소를 확인한 기록이다. 이번 작업에서는 아래 경로의 기존 JSON을 읽어 수치를 대조했다. 동일한 YOLO26n 모델과 `bus.jpg`(810×1080, W×H), PyTorch 2.8.0, Ultralytics 8.4.244, FP32, `imgsz=640`, `conf=0.25`, Batch Size=1 조건이다. 각 장치의 단일 실행이며 반복 벤치마크가 아니다.
+
+| 항목 | GPU | CPU |
+| --- | --- | --- |
+| 요청 장치 (`device_requested`) | `0` | `cpu` |
+| 실제 추론 장치 (`device`) | `cuda:0` | `cpu` |
+| 탐지 결과 | Person 4개, Bus 1개 | Person 4개, Bus 1개 |
+| 전처리 | 28.433 ms | 7.885 ms |
+| 추론 | 28.379 ms | 339.445 ms |
+| 후처리 | 17.766 ms | 3.285 ms |
+| 표시값 기준 단계별 시간 합계 | 74.578 ms | 350.615 ms |
+| Inference-only FPS 환산 | 약 35.24 | 약 2.95 |
+| 이미지·JSON 저장 | 성공 | 성공 |
+| `half` Deprecated 경고 | 미발생 | 미발생 |
+
+표의 시간은 소수 셋째 자리까지 표시했으며 합계는 **표시된 단계별 시간의 합**이다. CPU JSON 원시값의 합은 350.615608 ms로, 합산 후 반올림하면 350.616 ms가 된다. GPU 원시값 합은 74.577839 ms다. 표의 FPS와 아래 Speedup은 표시값이 아닌 JSON 원시값으로 계산했다.
+
+| 비교 항목 | 계산 기준 | 결과 |
+| --- | --- | --- |
+| GPU Inference Speedup | CPU 추론 시간 / GPU 추론 시간 | 약 11.96배 |
+| 단계별 합산 기준 Speedup | CPU 단계별 원시값 합 / GPU 단계별 원시값 합 | 약 4.70배 |
+| 최대 Confidence 절대 차이 | 대응 객체의 Confidence 차이 중 최대 | 약 0.000115 |
+| 최대 Bounding Box 좌표 절대 차이 | 대응 객체의 `xyxy` 좌표 차이 중 최대 | 약 0.041 pixel |
+
+출력 경로는 다음과 같으며 각각 `annotated.jpg`와 `detections.json`을 포함한다. 결과는 Git에서 제외한다.
+
+- GPU: `.cache/runs/yolo26n_device_check_gpu/`
+- CPU: `.cache/runs/yolo26n_device_check_cpu/`
 
 ## 결과 분석 및 트러블슈팅
 
 ### Python 실행 결과와 장치 기록 오류
 
-사용자가 기존 Python 코드를 실행한 결과는 다음과 같다. 이번 수정 중 재실행한 값은 아니다.
+이전 Python 실행은 요청 장치가 `"0"`인데 JSON에 `"cpu"`가 기록되었다. 당시 탐지는 Person 4개·Bus 1개, 전처리·추론·후처리는 30.572 / 28.354 / 22.162 ms였고 이미지·JSON 저장은 성공했다. 이 값은 수정 후 비교표와 별도의 과거 기록이다.
 
-| 항목 | 사용자 확인 결과 |
-| --- | --- |
-| `device_requested` / 기존 `device` | `"0"` / `"cpu"` |
-| 정밀도 설정 | FP32 |
-| 탐지 | Person 4개, Bus 1개 |
-| 전처리 / 추론 / 후처리 | 30.572 / 28.354 / 22.162 ms |
-| 파일 저장 | `annotated.jpg`, `detections.json` 성공 |
+설치된 8.4.244의 `BasePredictor.setup_model()`은 전달받은 모델을 `deepcopy()`한 뒤 추론 백엔드를 생성한다. 원본 `model.device`는 원본 `self.model` 파라미터의 장치를 반환하므로 CPU를 가리킬 수 있으며 추론용 복제본의 장치와 다를 수 있다. 기존 코드는 이 원본 장치를 기록했다. `Results.cpu()`는 결과 객체의 Tensor만 CPU로 이동하며 원본 모델이나 추론용 모델을 이동시키지 않는다. 따라서 결과 Tensor의 CPU 이동이 모델을 CPU로 바꾼 문제가 아니다.
 
-설치된 8.4.244의 `BasePredictor.setup_model()`은 전달받은 모델을 `deepcopy()`한 뒤 추론 백엔드를 생성한다. 원본 `model.device`는 `self.model` 파라미터의 장치를 반환하므로 CPU를 가리킬 수 있으며 추론용 복제본의 장치와 다를 수 있다. 기존 코드는 이 원본 장치를 기록했다. `Results.cpu()`는 결과 객체의 Tensor만 CPU로 이동하며 원본 모델이나 추론용 모델을 이동시키지 않는다. 따라서 결과 Tensor의 CPU 이동이 모델을 CPU로 바꾼 문제가 아니다.
+수정된 코드는 결과 Tensor를 CPU로 이동하기 전에 `model.predictor.device`를 기록한다. 해당 버전은 이 값을 추론 백엔드의 `self.model.device`에서 설정한다. 요청한 장치와 다르면 결과 저장 전에 오류로 종료한다. 수정 후 실제 실행의 JSON에서 GPU는 `device_requested="0"`, `device="cuda:0"`, CPU는 두 항목 모두 `"cpu"`임을 확인했다. 이는 수정된 실행의 실제 추론 장치 확인이며, 과거 잘못 기록된 실행의 장치를 소급하여 입증하는 것은 아니다. 추론 시간의 유사성만으로 GPU 실행을 판정하지 않는다.
 
-추론 백엔드의 장치는 `model.predictor.device`로 확인해야 한다. 해당 버전은 이 값을 `self.model.device`에서 설정하고, PyTorch 백엔드는 그 장치로 추론 모델을 이동시킨다. 기존 JSON의 `cpu` 표시는 실제 추론 장치를 확인한 값이 아니며, CLI 추론 시간 28.6 ms와 Python의 28.354 ms가 비슷하다는 사실만으로도 GPU 실행을 입증할 수 없다. 코드 경로상 원인은 장치 기록 대상의 오류이며, 이전 실행의 실제 장치는 수정 후 일반 SSH 터미널에서 재확인해야 한다.
+기존 `half=False`는 FP32 의도였지만, 설치 버전의 설정 처리가 `half` 자체를 deprecated 옵션으로 취급하여 경고를 발생시켰다. 현재 지원하는 통합 정밀도 설정 `quantize=32`로 FP32를 명시했고 원본 모델에도 `float()`를 적용한다. 여기서 32는 FP32 설정이며 저정밀도 양자화를 수행했다는 뜻이 아니다. Predictor는 `quantize == 16`일 때 FP16을 활성화한다. 수정 후 사용자가 실제 GPU·CPU 실행 모두에서 `half` Deprecated 경고 미발생을 확인했다.
 
-기존 `half=False` 경고는 설정 처리에서 `half`를 deprecated 옵션으로 취급하기 때문에 발생했다. 현재 설정의 `quantize=32`는 FP32이며 predictor는 `quantize == 16`일 때만 FP16을 활성화한다. 이 설정으로 교체했으며 실제 실행에서 경고가 사라졌는지는 후속 검증 항목이다.
+### CPU와 GPU의 수치 차이
 
-수정 후에는 CPU/GPU 정상 기록과 요청·실제 장치 불일치 오류를 실제 추론 없이 대역으로 검사했다. 수정 전 GPU 기록·불일치 처리 실패를 재현했고 수정 후 5가지 장치 조합과 FP32 인자 검사를 통과했다. 이는 장치 기록 로직 검사이며 GPU 동작 검증이 아니다. Python 문법 검사와 `git diff --check`도 통과했다.
+두 JSON의 탐지 클래스·개수와 나열 순서는 같고 박스 위치도 대응한다. 이 순서로 5개 객체를 짝지어 비교했으며, 일반적인 객체 매칭 알고리즘이나 데이터셋 정확도 평가는 수행하지 않았다. 최대 Confidence 절대 차이는 0.00011485815048217773, 최대 `xyxy` 좌표 절대 차이는 0.040618896484375 pixel이다.
+
+동일한 FP32 설정도 CPU·GPU의 연산 커널, 연산 순서와 부동소수점 반올림 차이로 비트 단위 동일성을 보장하지 않는다. 이런 차이가 이번 미세한 차이에 기여했을 가능성이 있으나 개별 연산 원인은 추적하지 않았다. 이번 이미지에서 탐지 결과가 대응한다는 사실만으로 다른 입력의 결과나 모델 정확도가 동일하다고 일반화하지 않는다.
+
+### GPU 전처리·후처리 시간의 해석
+
+이번 단일 실행에서는 GPU의 전처리·후처리 시간이 CPU보다 길었다. GPU 경로의 입력 Tensor 장치 전송·형식 변환, CUDA 커널 실행 및 동기화 비용, 최초 실행의 초기화·캐시 상태 등이 영향을 주었을 가능성이 있다. 배치 1의 작은 작업에서는 이러한 고정 비용의 비중이 클 수 있다. Jetson의 공유 메모리 구조에서도 장치 간 Tensor 처리에 드는 비용이 없다고 가정하지 않는다.
+
+정확한 원인은 아직 프로파일링하지 않았다. 각 가능성의 기여도, 실제 전송·연산 위치, 최초 실행 효과를 이번 시간만으로 분리할 수 없으며, 특정 항목을 원인으로 단정하지 않는다. 관측된 전처리·후처리 시간 차이 때문에 추론만의 Speedup(약 11.96배)보다 단계별 합산 Speedup(약 4.70배)이 작다.
 
 ### 단일 실행 시간의 해석
 
-91.6 ms는 제공된 단계별 시간의 합계다. 모델 로드, 이미지 읽기, 최초 준비·워밍업, 결과 시각화 및 파일 저장 등을 포함한 전체 프로그램 실행 시간과 다르다. 단일 CLI Smoke Test 측정값이므로 반복 추론 성능, 안정적인 FPS 또는 실제 End-to-End Latency로 해석하지 않는다. Python 코드도 `Results.speed`만 출력하며 End-to-End 측정을 구현하지 않는다.
+단계별 시간은 `Results.speed`의 이미지당 측정값이다. **단계별 시간 합계는 실제 End-to-End Latency가 아니다.** 모델 로드, 이미지 읽기, 최초 준비·워밍업, 결과의 CPU 이동·직렬화, 시각화와 파일 저장 등을 포함한 전체 경과 시간을 측정하지 않았다.
+
+**FPS는 단일 추론 시간에 `1000 / inference_ms`를 적용한 환산 수치이며 실제 영상 처리 FPS가 아니다.** GPU 약 35.24, CPU 약 2.95는 반복 처리량이나 안정적인 프레임 속도를 입증하지 않는다. 워밍업 조건과 반복 횟수, 전력·클럭·온도·백그라운드 부하를 통제하거나 기록한 비교가 아니므로 일반적인 장치 성능으로 확대 해석하지 않는다.
 
 ### CLI 중첩 저장 경로
 
 상대 `project` 경로를 넘긴 CLI에서 `runs/detect/` 아래에 `.cache/runs/...`가 중첩되었다. 현재 설치 버전의 `get_save_dir()`는 상대 project를 기본 runs 디렉터리와 task 아래에 결합한다.
 
-Python 코드에서는 프로젝트 내부의 출력 경로를 먼저 절대 경로로 정규화한다. API에도 절대 `project`와 디렉터리 이름을 전달하며, 실제 이미지·JSON은 정규화한 경로에 직접 저장한다. 이는 CLI 중첩 저장을 피하기 위한 구현이며 Python 실행으로 해결 결과를 확인한 상태는 아니다. 기존 CLI 결과는 이동하거나 삭제하지 않는다.
+Python 코드에서는 프로젝트 내부의 출력 경로를 먼저 절대 경로로 정규화한다. API에도 절대 `project`와 디렉터리 이름을 전달하며, 실제 이미지·JSON은 정규화한 경로에 직접 저장한다. 수정 후 GPU·CPU 결과는 위에 기록한 지정 경로에 저장되었다. 기존 CLI 결과는 이동하거나 삭제하지 않았다.
 
 ### 샌드박스의 GPU 접근 제한
 
-기존 [CUDA 실험 기록](cuda_basics.md)에서 샌드박스의 `/dev/nvmap` 접근 문제와 일반 SSH 터미널의 GPU 성공 결과가 구분되어 있다. 샌드박스에서의 GPU 접근 오류를 정상 `.venv`의 패키지 오류로 판단하여 재설치하지 않는다. 이번 작업은 GPU 추론 없이 문법과 `--help`만 실행 확인한다.
+기존 [CUDA 실험 기록](cuda_basics.md)에서 샌드박스의 `/dev/nvmap` 접근 문제와 일반 SSH 터미널의 GPU 성공 결과가 구분되어 있다. 샌드박스에서의 GPU 접근 오류를 정상 `.venv`의 패키지 오류로 판단하여 재설치하지 않는다. 이번 문서 갱신은 기존 결과 읽기와 문서 검사만 수행했다.
 
 ## 현재 실험의 한계
 
-- 기존 Python 실행의 탐지 및 파일 저장은 사용자 확인 완료다. 수정된 코드의 GPU·CPU 실행, 실제 추론 장치 기록, 경고 해소 및 이미지·JSON 내용 대조는 미검증이다.
-- 정답 주석을 이용한 정확도 평가, 반복·워밍업 조건 통제, CPU/GPU 성능 비교 및 자원 측정은 하지 않았다.
+- 수정된 Python 코드의 실제 GPU·CPU 추론, 장치 기록, 이미지·JSON 저장 및 경고 해소는 사용자 확인 완료다. 이번 작업에서 JSON 수치를 대조했으나 이미지의 시각적 내용이나 원본 실행 로그는 별도로 검증하지 않았다.
+- 단일 이미지·장치별 단일 실행이다. 정답 주석을 이용한 정확도 평가, 반복·워밍업 조건 통제, 실제 End-to-End 측정, 자원 사용량 및 전처리·후처리 프로파일링은 미완료다.
+- Lab 04-C의 CPU/GPU 반복 벤치마크는 미완료이며 코드를 아직 작성하지 않았다. 평균·분산·백분위 지연 시간과 지속 처리량은 확인하지 않았다.
 - `imgsz` 설정과 실제 Tensor 크기는 구분해야 하며 JSON에는 설정값만 기록한다.
 - 사용자 지정 `.pt` 모델은 현재 YOLO26n과 호환되는 객체 탐지 모델을 전제로 한다. 임의 모델·비영문 라벨·다른 체크포인트의 동작은 미검증이다.
 - 결과는 고정 파일명으로 덮어쓴다. 실행을 보존하려면 다른 `--output` 경로를 지정해야 한다.
@@ -194,4 +234,5 @@ Python 코드에서는 프로젝트 내부의 출력 경로를 먼저 절대 경
 
 - [Lab 04-A: 환경 구성](pytorch_yolo_setup.md)
 - [Python 파이프라인 소스](../src/yolo/inference.py)
-- 로컬 API 확인 대상: `.venv/lib/python3.10/site-packages/ultralytics/engine/results.py`, `engine/model.py`, `cfg/__init__.py`
+- 실제 결과 JSON: `.cache/runs/yolo26n_device_check_gpu/detections.json`, `.cache/runs/yolo26n_device_check_cpu/detections.json` (로컬 보관, Git 제외)
+- 로컬 API 확인 대상: `.venv/lib/python3.10/site-packages/ultralytics/engine/results.py`, `engine/model.py`, `engine/predictor.py`, `cfg/__init__.py`, `nn/autobackend.py`
