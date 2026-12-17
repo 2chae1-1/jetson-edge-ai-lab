@@ -1,0 +1,13 @@
+# Lab 04-A: 검증된 주요 패키지의 버전 고정 목록. 전체 전이 의존성 Lockfile은 아니다.
+# 1단계: 아래 두 패키지는 Jetson 전용 인덱스에서 --no-deps로 별도 설치한다.
+# https://pypi.jetson-ai-lab.io/jp6/cu126
+torch==2.8.0
+torchvision==0.23.0
+
+# 2단계: 아래 패키지와 필요한 전이 의존성은 일반 PyPI에서 설치한다.
+# 이 파일 전체를 제약 조건(-c)으로 사용하여 위 PyTorch 버전도 유지한다.
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+ultralytics-opencv-headless==8.4.244
+cffi==2.1.1
+pycparser==3.11

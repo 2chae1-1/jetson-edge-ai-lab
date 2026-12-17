@@ -33,16 +33,19 @@ NVIDIA Jetson에서 GPU 가속, AI 모델 배포와 추론 최적화를 학습�
 | --- | --- | --- |
 | Step 3: 네이티브 CUDA GPU 연산 | CUDA 런타임 12.6 (12060), Orin GPU, 컴퓨트 기능 8.7 확인. 벡터 덧셈 1,025개 결과가 CPU 계산과 모두 일치 | [CUDA 실험 문서](docs/cuda_basics.md), [CUDA 소스](src/cuda/vector_add.cu) |
 | Step 4: Docker 기반 CUDA GPU 연동 | Docker 28.2.2, NVIDIA Container Runtime 등록 확인. `nvcr.io/nvidia/l4t-cuda:12.6.11-runtime` 이미지(2.09GB)에서 같은 GPU·런타임과 1,025개 결과 일치 확인. 실행 후 남은 컨테이너 없음 | [Docker 실험 문서](docs/docker_basics.md), [실행 스크립트](scripts/run_cuda_docker.sh) |
+| Lab 04-A: PyTorch 및 YOLO26n 추론 환경 구성 | PyTorch 2.8.0, Torchvision 0.23.0, CUDA 12.6, CUDA Available=True, Orin 확인. NumPy → PyTorch → CUDA 행렬 곱셈 → NumPy 변환 PASS, pip check 통과, YOLO26n 모델 다운로드 성공 | [환경 구성 문서](docs/pytorch_yolo_setup.md), [재현 스크립트](scripts/setup_yolo_env.sh), [주요 의존성 명세](requirements/yolo-jetson.txt) |
 
 Docker의 수동 GPU 실행은 `sudo docker run`으로 성공했다. 일반 사용자 `linux`는 `docker` 그룹에 속하지 않아 소켓 접근 권한 오류가 발생했다. 실행 스크립트는 기본적으로 일반 사용자 권한을 사용하며, 사용자가 `--sudo`를 명시한 경우에만 Docker 명령에 sudo를 적용한다. 변경된 스크립트 자체의 실제 GPU 실행은 아직 확인하지 않았다.
 
-현재 완료 기록은 GPU 연산의 정확성과 컨테이너 연동을 확인한 결과다. 실행 시간, 처리량, 메모리 사용량 등의 성능 비교는 아직 측정하지 않았다. 샌드박스의 GPU 접근 실패와 일반 SSH 터미널의 성공 기록은 CUDA 실험 문서에 구분해 기록되어 있다.
+Lab 04의 환경 구성 단계(Lab 04-A)는 완료했으며 YOLO26n 추론과 CPU/GPU 성능 측정은 미완료다. 새 환경 재현 스크립트의 실제 설치 실행도 미검증이며, 기존 `.venv`가 있으면 변경 없이 중단하도록 작성했다.
+
+현재 완료 기록은 GPU 연산의 정확성, 컨테이너 연동 및 PyTorch 환경 구성을 확인한 결과다. 실행 시간, 처리량, 메모리 사용량 등의 성능 비교는 아직 측정하지 않았다. 샌드박스의 GPU 접근 실패와 일반 SSH 터미널의 성공 기록은 CUDA 실험 문서에 구분해 기록되어 있다.
 
 ## 예정된 실험
 
 다음 항목은 실험 계획이며 구현 완료나 성능 검증을 의미하지 않는다.
 
-- [ ] 로컬 이미지·영상에서 YOLO 모델 배포 및 기본 추론 결과 확인
+- [ ] 로컬 이미지·영상에서 YOLO26n 추론 성공 확인 및 CPU/GPU 성능 측정
 - [ ] TensorRT 추론 엔진 변환 및 동일 조건에서 지연 시간·처리량 비교
 - [ ] 모델 경량화 및 정밀도 변경에 따른 정확도·자원 사용량 비교
 - [ ] CPU·GPU·메모리 등 하드웨어 자원 사용량과 성능 측정
