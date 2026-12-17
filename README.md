@@ -27,6 +27,7 @@ An educational lab for running AI inference on a Jetson and measuring how CUDA, 
 ## 진행 상태
 
 - [x] Step 3: 네이티브 CUDA의 실제 GPU 연산 검증 완료. 사용자가 VSCode 일반 SSH 터미널에서 Orin GPU(컴퓨트 기능 8.7), CUDA 런타임 12.6 및 1,025개 GPU 결과와 CPU 계산의 일치를 확인했다. 기존 Codex 샌드박스 실패 기록과 환경 비교는 [CUDA 실행 기록](docs/cuda_basics.md)을 참고한다.
+- [x] Step 4: Docker 기반 CUDA GPU 연동 실습 완료. Docker 28.2.2와 NVIDIA Container Runtime, `nvcr.io/nvidia/l4t-cuda:12.6.11-runtime` 이미지(2.09GB)에서 Orin GPU(컴퓨트 기능 8.7), CUDA 런타임 12.6 및 1,025개 GPU 결과와 CPU 계산의 일치를 사용자가 확인했다. 실행 후 남은 컨테이너도 없었다. [Docker 실습 문서](docs/docker_basics.md)와 [실행 스크립트](scripts/run_cuda_docker.sh)를 참고한다. 새 스크립트의 실제 GPU 실행은 일반 SSH 터미널에서 사용자가 확인한다.
 
 ## Roadmap
 
