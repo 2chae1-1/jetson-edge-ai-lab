@@ -1,5 +1,7 @@
 # Lab 04-B. YOLO26n Python 객체 탐지 파이프라인
 
+**상태 · Completed**
+
 ## 실험 목적
 
 기존 YOLO26n 모델과 테스트 이미지로 단일 이미지 객체 탐지 파이프라인을 구현한다. 탐지 결과를 터미널, Bounding Box를 그린 이미지, JSON으로 확인하고 각 단계의 역할을 이해한다.
@@ -103,35 +105,6 @@ Confidence는 모델이 해당 객체·클래스 예측에 부여한 점수다. 
 
 터미널에도 같은 객체별 정보를 출력한다. Confidence는 터미널에서 소수 6자리로 표시하며 JSON에서는 별도 반올림하지 않는다.
 
-## 실행 방법
-
-프로젝트 루트의 일반 SSH 터미널에서 기존 가상환경으로 실행한다. 예시는 기존 실측 결과와 다른 출력 경로를 사용한다. 같은 경로로 재실행하면 출력 파일을 덮어쓰므로 실행마다 새 `--output`을 지정한다.
-
-```bash
-# 인자 확인: 모델 로드 및 추론 없음
-.venv/bin/python -B src/yolo/inference.py --help
-
-# GPU: YOLO26n, bus.jpg, CUDA GPU 0, FP32, Batch Size=1
-.venv/bin/python -B src/yolo/inference.py \
-  --model models/yolo26n.pt \
-  --source .cache/samples/bus.jpg \
-  --device 0 --imgsz 640 --conf 0.25 \
-  --output .cache/runs/yolo26n_reproduction_gpu
-
-# CPU: 같은 모델·이미지·정밀도·입력 크기·임계값·배치 크기
-.venv/bin/python -B src/yolo/inference.py \
-  --model models/yolo26n.pt \
-  --source .cache/samples/bus.jpg \
-  --device cpu --imgsz 640 --conf 0.25 \
-  --output .cache/runs/yolo26n_reproduction_cpu
-
-# 기존 결과 확인: 추론 없음
-.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_gpu/detections.json
-.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_cpu/detections.json
-```
-
-FP32와 Batch Size=1은 코드의 `quantize=32`, `batch=1`로 고정되어 있다. JSON의 `device_requested`와 `device`로 요청·실제 장치를 구분한다.
-
 ## 검증 근거
 
 - GPU·CPU `detections.json`에서 장치, 공통 입력·설정, 탐지 클래스·개수, 단계별 시간을 대조했다. 두 `annotated.jpg` 모두 810 × 1080 JPEG로 확인했다.
@@ -204,7 +177,7 @@ FP32와 Batch Size=1은 코드의 `quantize=32`, `batch=1`로 고정되어 있�
 
 ### CPU와 GPU의 수치 차이
 
-두 JSON의 탐지 클래스·개수와 나열 순서는 같고 박스 위치도 대응한다. 이 순서로 5개 객체를 짝지어 비교했으며, 일반적인 객체 매칭 알고리즘이나 데이터셋 정확도 평가는 수행하지 않았다. 최대 Confidence 절대 차이는 0.00011485815048217773, 최대 `xyxy` 좌표 절대 차이는 0.040618896484375 pixel이다.
+두 JSON의 탐지 클래스·개수와 나열 순서는 같고 박스 위치도 대응한다. 이 순서로 5개 객체를 짝지어 비교했으며, 이 단일 이미지 실험에서는 일반적인 객체 매칭 알고리즘이나 데이터셋 정확도 평가를 수행하지 않았다. 최대 Confidence 절대 차이는 0.00011485815048217773, 최대 `xyxy` 좌표 절대 차이는 0.040618896484375 pixel이다.
 
 동일한 FP32 설정도 CPU·GPU의 연산 커널, 연산 순서와 부동소수점 반올림 차이로 비트 단위 동일성을 보장하지 않는다. 이런 차이가 이번 미세한 차이에 기여했을 가능성이 있으나 개별 연산 원인은 추적하지 않았다. 이번 이미지에서 탐지 결과가 대응한다는 사실만으로 다른 입력의 결과나 모델 정확도가 동일하다고 일반화하지 않는다.
 
@@ -233,10 +206,39 @@ Python 코드에서는 프로젝트 내부의 출력 경로를 먼저 절대 경
 ## 현재 실험의 한계
 
 - 단일 이미지·장치별 단일 실행이다. 정답 주석을 이용한 정확도 평가, 반복·워밍업 조건 통제, 영상 End-to-End 측정과 실행 중 자원 관측, 개별 Kernel 프로파일링의 범위 밖이다.
-- 반복 지연 시간, FP32 정책 및 실제 입력 Tensor의 Shape·dtype·장치 검증은 [Lab 04-C](yolo_benchmark.md)에서 다룬다.
+- 반복 지연 시간, FP32 정책 및 실제 입력 Tensor의 Shape·dtype·장치 검증, GPU 정책별 커널 추적은 [Lab 04-C](yolo_benchmark.md)에서 다룬다. 정답 기반 정확도는 별도 [Lab 04-D의 COCO 500장 평가](yolo_precision_evaluation.md)에 기록했다.
 - `imgsz` 설정과 실제 Tensor 크기는 구분해야 하며 JSON에는 설정값만 기록한다.
 - 사용자 지정 `.pt` 모델은 현재 YOLO26n과 호환되는 객체 탐지 모델을 전제로 한다. 임의 모델·비영문 라벨·다른 체크포인트의 동작은 미검증이다.
 - 결과는 고정 파일명으로 덮어쓴다. 실행을 보존하려면 다른 `--output` 경로를 지정해야 한다.
+
+## 실행 방법
+
+프로젝트 루트의 일반 SSH 터미널에서 기존 가상환경으로 실행한다. 예시는 기존 실측 결과와 다른 출력 경로를 사용한다. 같은 경로로 재실행하면 출력 파일을 덮어쓰므로 실행마다 새 `--output`을 지정한다.
+
+```bash
+# 인자 확인: 모델 로드 및 추론 없음
+.venv/bin/python -B src/yolo/inference.py --help
+
+# GPU: YOLO26n, bus.jpg, CUDA GPU 0, FP32, Batch Size=1
+.venv/bin/python -B src/yolo/inference.py \
+  --model models/yolo26n.pt \
+  --source .cache/samples/bus.jpg \
+  --device 0 --imgsz 640 --conf 0.25 \
+  --output .cache/runs/yolo26n_reproduction_gpu
+
+# CPU: 같은 모델·이미지·정밀도·입력 크기·임계값·배치 크기
+.venv/bin/python -B src/yolo/inference.py \
+  --model models/yolo26n.pt \
+  --source .cache/samples/bus.jpg \
+  --device cpu --imgsz 640 --conf 0.25 \
+  --output .cache/runs/yolo26n_reproduction_cpu
+
+# 기존 결과 확인: 추론 없음
+.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_gpu/detections.json
+.venv/bin/python -B -m json.tool .cache/runs/yolo26n_device_check_cpu/detections.json
+```
+
+FP32와 Batch Size=1은 코드의 `quantize=32`, `batch=1`로 고정되어 있다. JSON의 `device_requested`와 `device`로 요청·실제 장치를 구분한다.
 
 ## 참고 자료
 

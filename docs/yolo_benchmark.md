@@ -1,26 +1,10 @@
 # Lab 04-C: YOLO26n PyTorch CPU/GPU 반복 추론 벤치마크
 
+**상태 · Completed**
+
 ## 실험 목적과 현재 상태
 
-[benchmark.py](../src/yolo/benchmark.py)는 한 장의 이미지를 메모리에 읽고 프로세스마다 모델 인스턴스 하나를 재사용해 지연 시간 분포를 측정한다. CPU와 GPU를 별도 프로세스로 실행해 장치와 연산 정책에 따른 차이를 확인했다. Jetson에서 조건별 100회 반복 측정 3건을 완료했으며, 별도 GPU 실험에서 정책별 Raw Output의 수치 오차를 비교했다. 이후 GPU IEEE FP32 1,000회 반복과 `tegrastats` 자원 관측, 두 GPU 정책의 최종 Detection 비교를 추가했다. 아래 결과는 2026-12-17~18 UTC에 저장된 실험 기록을 읽어 대조했다.
-
-## 초기 탐색 벤치마크
-
-첫 반복 벤치마크에서는 FP32 Tensor, 정사각형 입력과 반복 횟수를 맞췄다. GPU 경로의 Intra-op은 1로, CPU 경로의 5와 달랐고 GPU에서는 기존 `cudnn_allow_tf32=True`가 기록되었다. `cuda_matmul_allow_tf32`는 `False`였다.
-
-| 항목 | CPU | GPU |
-| --- | ---: | ---: |
-| Intra-op Threads | 5 | 1 |
-| Inter-op Threads | 6 | 6 |
-| Tensor dtype | FP32 | FP32 |
-| cuDNN TF32 | 해당 없음 | 허용 |
-| Mean Wall-clock | 891.373 ms | 38.579 ms |
-| Median | 909.991 ms | 38.508 ms |
-| P95 | 1,144.582 ms | 38.963 ms |
-| Std | 185.606 ms | 0.279 ms |
-| CV | 20.82% | 0.72% |
-
-평균 기준 GPU Speedup은 Wall-clock 23.11배, Inference 30.94배였다. 스레드 수와 연산 정책이 함께 달랐으므로 탐색 결과로 보존했다. 장치 비교의 기준선에는 아래의 동일 IEEE FP32 조건을 사용한다. 기존 JSON과 CSV는 `.cache/benchmarks/yolo26n_cpu/`, `.cache/benchmarks/yolo26n_gpu/`에 있다.
+[benchmark.py](../src/yolo/benchmark.py)는 한 장의 이미지를 메모리에 읽고 프로세스마다 모델 인스턴스 하나를 재사용해 지연 시간 분포를 측정한다. CPU와 GPU를 별도 프로세스로 실행해 장치와 연산 정책에 따른 차이를 확인했다. Jetson에서 조건별 100회 반복 측정 3건을 완료했으며, 별도 GPU 실험에서 정책별 Raw Output의 수치 오차를 비교했다. 이후 GPU IEEE FP32 1,000회 반복과 `tegrastats` 자원 관측, 두 GPU 정책의 최종 Detection 비교를 추가했다. 별도의 Nsight Compute 커널 추적으로 정책별 실제 TF32 연산을 확인했으며, 정답 기반 COCO 500장 정확도 평가는 [Lab 04-D](yolo_precision_evaluation.md)에 기록했다. 아래 결과는 2026-12-17~18 UTC에 저장된 실험 기록을 읽어 대조했다.
 
 ## 실험 환경과 통제 변수
 
@@ -110,36 +94,29 @@ CPU 경로에서는 이 프로그램이 CUDA 동기화를 호출하지 않는다
 - FPS 환산: `1000 / Mean_latency_ms`. 각 지표별 평균으로 계산하며 개별 FPS의 평균이 아니다. 평균이 0이면 JSON `null`이다. `inference_ms` 기준은 추론 구간만, `wall_clock_ms` 기준은 메모리 predict 호출 기준이다. 실제 영상 스트리밍 FPS가 아니다.
 - Speedup: 동일 지표의 `CPU Mean / GPU Mean`. 예를 들어 전체 predict 비교에는 양쪽 `wall_clock_ms.mean`을 사용한다. 서로 다른 구간의 평균을 섞지 않는다. 코드는 한 장치의 통계만 저장하며 Speedup은 두 실행 결과로 계산한다.
 
-## 구현과 실행 방법
+## 구현 방법
 
 [inference.py](../src/yolo/inference.py)의 프로젝트 루트 기준 경로 함수를 재사용하고, 로컬 파일 검증·캐시 환경변수·실제 Predictor 장치 확인 방식을 따른다. Python 표준 라이브러리와 기존 설치 패키지만 사용한다. `--help`와 인자 검증은 Ultralytics/PyTorch import 전에 처리한다.
 
 상대 경로는 현재 디렉터리와 무관하게 프로젝트 루트 기준이다. `~` 및 절대 경로를 지원한다. 모델·이미지가 없거나 모델이 `.pt`가 아니면 다운로드 없이 종료한다. 출력은 프로젝트 내부로 제한하며 심볼릭 링크는 정규화한다. 결과 파일의 심볼릭 링크, 입력과 같은 파일 및 입력의 하드 링크 덮어쓰기를 거부한다. 설정·임시·모델 캐시도 `.cache/` 아래로 지정하고 자동 설치·온라인 확인과 CUDA 디스크 캐시를 끈다.
 
-재현 명령은 Jetson의 일반 SSH 터미널에서 프로젝트 루트와 기존 `.venv`를 사용한다. `--output`에 새 경로를 지정해 원본을 보존한다.
+## 초기 탐색 벤치마크
 
-```bash
-.venv/bin/python -B src/yolo/benchmark.py --help
-benchmark_output=".cache/benchmarks/reproduction_$(date -u +%Y%m%dT%H%M%S)"
-benchmark_args=(--model models/yolo26n.pt --source .cache/samples/bus.jpg
-  --threads 5 --interop-threads 6 --imgsz 640 --conf 0.25 --warmup 10 --iterations 100)
+첫 반복 벤치마크에서는 FP32 Tensor, 정사각형 입력과 반복 횟수를 맞췄다. GPU 경로의 Intra-op은 1로, CPU 경로의 5와 달랐고 GPU에서는 기존 `cudnn_allow_tf32=True`가 기록되었다. `cuda_matmul_allow_tf32`는 `False`였다.
 
-# A · CPU IEEE FP32
-.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
-  --device cpu --precision-policy ieee --output "$benchmark_output/cpu_controlled"
+| 항목 | CPU | GPU |
+| --- | ---: | ---: |
+| Intra-op Threads | 5 | 1 |
+| Inter-op Threads | 6 | 6 |
+| Tensor dtype | FP32 | FP32 |
+| cuDNN TF32 | 해당 없음 | 허용 |
+| Mean Wall-clock | 891.373 ms | 38.579 ms |
+| Median | 909.991 ms | 38.508 ms |
+| P95 | 1,144.582 ms | 38.963 ms |
+| Std | 185.606 ms | 0.279 ms |
+| CV | 20.82% | 0.72% |
 
-# B · GPU IEEE FP32
-.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
-  --device 0 --precision-policy ieee --output "$benchmark_output/gpu_ieee"
-
-# C · GPU FP32 + cuDNN Convolution TF32 허용
-.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
-  --device 0 --precision-policy cudnn-conv-tf32 --output "$benchmark_output/gpu_cudnn_tf32"
-
-wc -l "$benchmark_output"/{cpu_controlled,gpu_ieee,gpu_cudnn_tf32}/measurements.csv
-```
-
-100회 반복의 CSV는 헤더를 포함해 101행이다. `summary.json`에서 실제 Predictor 장치와 최초 관찰 Tensor의 장치가 A에서 `cpu`, B·C에서 `cuda:0`이고 dtype이 모두 `torch.float32`인지 확인한다. 입력 Shape, 공통 설정 및 정책별 Getter도 함께 대조한다.
+평균 기준 GPU Speedup은 Wall-clock 23.11배, Inference 30.94배였다. 스레드 수와 연산 정책이 함께 달랐으므로 탐색 결과로 보존했다. 장치 비교의 기준선에는 아래의 동일 IEEE FP32 조건을 사용한다. 기존 JSON과 CSV는 `.cache/benchmarks/yolo26n_cpu/`, `.cache/benchmarks/yolo26n_gpu/`에 있다.
 
 ## 통제 벤치마크 결과
 
@@ -162,16 +139,6 @@ wc -l "$benchmark_output"/{cpu_controlled,gpu_ieee,gpu_cudnn_tf32}/measurements.
 | Inference | 737.827 / 759.295 / 955.040 / 154.857 | 27.141 / 26.939 / 28.108 / 0.514 | 28.835 / 28.520 / 32.448 / 1.225 |
 | Postprocessing | 3.950 / 3.727 / 5.233 / 0.684 | 2.869 / 2.865 / 2.971 / 0.058 | 2.959 / 2.955 / 3.023 / 0.056 |
 | Stages Total | 751.311 / 774.862 / 968.046 / 156.179 | 36.191 / 35.959 / 37.299 / 0.591 | 38.301 / 37.971 / 42.143 / 1.303 |
-
-### 장치 및 Precision Policy 비교
-
-동일 IEEE FP32에서 GPU Speedup은 `CPU Mean Wall-clock / GPU Mean Wall-clock`으로 계산했다. 752.857 ms를 37.081 ms로 나누면 약 **20.30배**다.
-
-GPU에서 cuDNN Convolution TF32를 허용한 실행의 평균 Wall-clock은 39.214 ms로 IEEE FP32의 37.081 ms보다 **5.75%** 높았다. Inference 평균도 27.141 ms에서 28.835 ms로 **6.24%** 높았다. 이번 실행에서는 TF32 허용에 따른 지연 시간 개선이 관측되지 않았다. Getter의 `cudnn.conv=tf32`는 정책이 적용됐음을 보여 준다. 실제 TF32 Kernel 선택 여부는 프로파일링하지 않았으므로 이번 차이의 원인이나 TF32의 일반적인 성능은 판단할 수 없다.
-
-### CPU 변동성
-
-CPU의 Wall-clock CV는 초기 탐색에서 20.82%, 스레드를 통제한 실행에서 20.75%였다. 공통 스레드 수를 적용한 뒤에도 CPU 지연 시간의 상대 변동은 비슷했다. 통제 실행의 Inference Std는 154.857 ms로 전체 Wall-clock Std 156.240 ms에 가까웠다. CPU CSV에서 Inference와 Wall-clock의 Pearson 상관계수는 약 0.9998로, 추론 단계가 전체 지연 시간의 변동을 대부분 설명한다. DVFS, CPU Scheduling, 백그라운드 부하와 Thread Contention은 가능한 요인이며 각 요인의 영향을 따로 측정하지 않았다.
 
 ## Precision Policy별 Raw Output 수치 비교
 
@@ -196,15 +163,7 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 | `feats[1]` | (1, 128, 40, 40) | 204,800 | 0.2471410632 | 0.0006167518 | 0.0018378251 | 0.9999959452 | `False` |
 | `feats[2]` | (1, 256, 20, 20) | 102,400 | 0.0700294971 | 0.0006196432 | 0.0018236324 | 0.9999977049 | `False` |
 
-전체 벡터의 방향은 매우 유사했고, 가장 큰 원소 차이는 `feats[1]`에서 관측됐다. 이 지표의 단위는 각 Raw Tensor의 값 범위를 따르므로 `boxes` 오차를 원본 이미지의 픽셀 좌표 차이로 해석할 수 없다. GPU 정책 간 후처리된 Detection의 일치 여부는 아래 추가 실험에서 확인했고, 데이터셋의 mAP는 후속 검증이 필요하다. 정책별 출력을 고정 순서로 한 번씩만 수집했고 결정론적 연산도 활성화하지 않았으므로 실행 순서와 동일 정책 내 비결정성의 영향을 분리할 수 없다.
-
-재현 시 비교 스크립트는 전용 결과 루트 아래의 새 경로를 사용한다.
-
-```bash
-.venv/bin/python -B src/yolo/compare_precision.py \
-  --device 0 --threads 5 --interop-threads 6 --warmup 10 \
-  --output ".cache/benchmarks/yolo26n_precision_comparison/reproduction_$(date -u +%Y%m%dT%H%M%S)"
-```
+전체 벡터의 방향은 매우 유사했고, 가장 큰 원소 차이는 `feats[1]`에서 관측됐다. 이 지표의 단위는 각 Raw Tensor의 값 범위를 따르므로 `boxes` 오차를 원본 이미지의 픽셀 좌표 차이로 해석할 수 없다. GPU 정책 간 후처리된 Detection의 일치 여부는 아래 추가 실험에서 확인했고, 정답 기반 데이터셋 mAP는 별도 [COCO 500장 평가](yolo_precision_evaluation.md)에서 확인했다. 정책별 출력을 고정 순서로 한 번씩만 수집했고 결정론적 연산도 활성화하지 않았으므로 실행 순서와 동일 정책 내 비결정성의 영향을 분리할 수 없다.
 
 ## Precision Policy별 최종 Detection 비교 (추가 실험)
 
@@ -228,7 +187,7 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 | 최대 좌표 절대 차이 (전체 대응 쌍의 `xyxy` 성분 기준) | 1.119140625 px |
 | 최대 Confidence 절대 차이 | 0.0004454851 |
 
-단일 `bus.jpg`에서 최종 탐지 5개 모두 같은 클래스의 Bounding Box에 대응됐으며 위치와 Confidence 차이가 작았다. 대응 IoU는 두 정책의 탐지 결과 사이에서 계산했다. 정답 Annotation과의 비교, mAP 및 데이터셋 정확도 평가는 수행하지 않았다. 입력과 모델의 동일성, Getter 및 수치 비교 결과를 확인했으나 실제 TF32 Kernel 사용 여부는 미확인이다.
+단일 `bus.jpg`에서 최종 탐지 5개 모두 같은 클래스의 Bounding Box에 대응됐으며 위치와 Confidence 차이가 작았다. 대응 IoU는 두 정책의 탐지 결과 사이에서 계산했다. 이 단일 이미지 실험에서는 정답 Annotation을 사용하지 않았다. 정답 기반 mAP는 [Lab 04-D](yolo_precision_evaluation.md), 실제 TF32 연산 사용 여부는 별도 커널 추적에서 확인했다.
 
 ## 하드웨어 자원 관측
 
@@ -255,15 +214,6 @@ GPU IEEE FP32 조건에서 반복 횟수를 1,000회로 늘려 별도로 실행�
 - 자원 시계열: `.cache/benchmarks/yolo26n_resources_20261217_194053/tegrastats.log`
 - 반복 측정: `.cache/benchmarks/yolo26n_gpu_ieee_resources_20261217_194058/` (`summary.json`, `measurements.csv`)
 
-`summary.json`에 기록된 실행 명령은 다음과 같다. 재현 시에는 새로운 출력 경로를 사용한다.
-
-```bash
-.venv/bin/python src/yolo/benchmark.py \
-  --device 0 --precision-policy ieee --threads 5 --interop-threads 6 \
-  --warmup 10 --iterations 1000 \
-  --output .cache/benchmarks/yolo26n_gpu_ieee_resources_20261217_194058
-```
-
 CSV의 1,000개 `wall_clock_ms` 값을 평균한 결과 **36.978 ms**이며 JSON의 평균(36.97844258699956 ms)과 일치한다. 반복 Wall-clock 합계는 약 36.978초다. JSON의 `started_at_utc`는 2026-12-18 00:41:07.927189 UTC(현지 시각 2026-12-17 19:41:07.927189)이며 이미지 로딩 직전 시각이다. 통계용 반복의 정확한 시작·종료 시각은 저장되지 않았다.
 
 `tegrastats.log`에서 부하의 변화와 반복 소요 시간을 근거로 현지 시각 **2026-12-17 19:41:12~19:41:50**을 추정 부하 구간으로 사용했다. 양 끝 초에 해당하는 표본을 모두 포함한 190개 로그 행을 집계했다. 정확한 `tegrastats` 실행 명령은 기록에 없으며, 로그 행의 시간 분포는 약 200 ms 간격에 해당한다.
@@ -281,9 +231,57 @@ CSV의 1,000개 `wall_clock_ms` 값을 평균한 결과 **36.978 ms**이며 JSON
 
 추정 구간에는 초기화·Warm-up·반복 종료 전후의 표본이 포함될 수 있다. 개별 추론과 자원 표본의 시간 대응은 미확인이다. 이 결과는 GPU IEEE FP32 실행 중의 자원 상태를 관측한 것으로, 기존 세 통제 실험 또는 다른 정책의 자원 사용량과 직접 비교할 수 없다. 추가 실행의 JSON에서도 `power_mode_clocks_temperature`는 `미측정`이며, 이번 외부 로그의 온도·전력 관측과 별도로 실제 전력 모드 및 클럭 설정은 확인하지 않았다.
 
+## TF32 커널 추적
+
+### 실험 조건
+
+[profile_tf32.py](../src/yolo/profile_tf32.py)로 IEEE와 cuDNN Convolution TF32 허용 정책을 각각 독립 실행했다. 기존 벤치마크와 동일한 `yolo26n.pt`, `bus.jpg`를 사용하고 IEEE 정책의 `predict()` 1회로 fusion·eval 모델과 실제 FP32 입력을 준비했다. 정책별 Warm-up Forward 10회 이후 NVTX 범위 `yolo26n_forward`의 단일 native Forward를 Nsight Compute로 수집했다. 모델 내부 Detect Head까지 포함하며 Predictor 후처리는 범위 밖이다.
+
+| 항목 | 두 실행의 공통 기록 |
+| --- | --- |
+| 장치 및 라이브러리 | `cuda:0` (Orin, CC 8.7), PyTorch 2.8.0, CUDA 12.6, cuDNN 9.3.0, Ultralytics 8.4.244 |
+| 입력 | `(1, 3, 640, 640)`, `torch.float32`, Batch Size 1, `rect=False` |
+| 스레드 및 cuDNN | Intra-op 5 / Inter-op 6, benchmark 및 deterministic 비활성화 |
+| 모델·입력 동일성 | 양쪽 metadata의 파라미터·버퍼 SHA-256과 입력 SHA-256 일치 |
+| 정책 | 요청·실제 Getter 일치, TF32 허용 실행에서 `cudnn.conv`만 `tf32`, `NVIDIA_TF32_OVERRIDE=null`(미설정) |
+
+2026-12-18 UTC의 다음 두 실행을 근거로 사용한다. 디렉터리마다 `metadata.json`, `forward.ncu-rep`, `kernels.csv`가 있다.
+
+- IEEE(01:34 시작): `.cache/profiles/yolo26n/ieee_xlpMV9qU/`
+- cuDNN Conv TF32 허용(01:40 시작): `.cache/profiles/yolo26n/tf32_qbJGtyXB/`
+
+사용자가 알려 준 다른 GPU 작업과 겹쳤던 이전 프로파일(`ieee_RSB2b5bt/`, `tf32_BSzrYaiE/`)은 근거에서 제외했다.
+
+### 실제 결과 및 해석
+
+`kernels.csv`에서 ID가 있는 커널 실행 행을 집계했다. TF32 입력·FP32 출력 Tensor 연산 카운터 `sm__ops_path_tensor_src_tf32_dst_fp32.sum`을 실행별로 합산하고, 카운터가 양수인 행의 개수를 세었다.
+
+| 지표 | IEEE FP32 | cuDNN Conv TF32 허용 |
+| --- | ---: | ---: |
+| TF32 연산 수 합계 | 0 | 5,495,586,816 |
+| 전체 커널 실행 수 | 392 | 434 |
+| TF32 연산 수 양수인 커널 실행 | 0/392 | 76/434 |
+| TF32 양수 커널 실행 개수 비율 | 0% | 17.51% |
+
+새 프로파일에서 IEEE 정책의 TF32 연산은 0이었고 TF32 허용 정책은 양수였으므로 해당 Forward에서 실제 TF32 연산 사용을 확인했다. 17.51%는 `76 / 434 × 100`으로 계산한 커널 실행 개수의 비율이다. 시간 점유율이나 전체 연산량 중 TF32의 비율을 뜻하지 않는다.
+
+프로파일링 시간은 벤치마크 성능 비교에서 제외한다. `kernels.csv`에 GPU 캐시가 통제되지 않고 GPU 클럭은 변경되지 않았다는 경고가 기록되어 있다. 커널 추적 결과는 별도의 native Forward 한 번에 해당하며 과거 100회 `predict()` 벤치마크의 지연 증가 원인은 이 결과로 확정할 수 없다. COCO 500장 평가의 모든 Forward를 추적한 결과도 아니다.
+
+## 결과 분석
+
+### 장치 및 Precision Policy 비교
+
+동일 IEEE FP32에서 GPU Speedup은 `CPU Mean Wall-clock / GPU Mean Wall-clock`으로 계산했다. 752.857 ms를 37.081 ms로 나누면 약 **20.30배**다.
+
+GPU에서 cuDNN Convolution TF32를 허용한 실행의 평균 Wall-clock은 39.214 ms로 IEEE FP32의 37.081 ms보다 **5.75%** 높았다. Inference 평균도 27.141 ms에서 28.835 ms로 **6.24%** 높았다. 이번 실행에서는 TF32 허용에 따른 지연 시간 개선이 관측되지 않았다. Getter의 `cudnn.conv=tf32`는 정책이 적용됐음을 보여 준다. 후속 커널 추적에서 실제 TF32 연산을 확인했지만, 이전 벤치마크와는 별도 실행이므로 당시 지연 시간 증가의 원인이나 TF32의 일반적인 성능은 판단할 수 없다.
+
+### CPU 변동성
+
+CPU의 Wall-clock CV는 초기 탐색에서 20.82%, 스레드를 통제한 실행에서 20.75%였다. 공통 스레드 수를 적용한 뒤에도 CPU 지연 시간의 상대 변동은 비슷했다. 통제 실행의 Inference Std는 154.857 ms로 전체 Wall-clock Std 156.240 ms에 가까웠다. CPU CSV에서 Inference와 Wall-clock의 Pearson 상관계수는 약 0.9998로, 추론 단계가 전체 지연 시간의 변동을 대부분 설명한다. DVFS, CPU Scheduling, 백그라운드 부하와 Thread Contention은 가능한 요인이며 각 요인의 영향을 따로 측정하지 않았다.
+
 ## 출력 데이터 구조와 덮어쓰기
 
-다음은 기존 통제 실험과 추가 실험의 실제 출력 경로다. 반복 벤치마크의 기본 출력 경로는 장치 및 Precision Policy 기준이며 현재 Precision 비교 스크립트는 `--output` 생략 시 전용 결과 루트 아래에 시각별 디렉터리를 생성한다.
+다음은 반복 벤치마크·수치 비교·자원 측정의 실제 출력 경로다. 커널 추적 파일은 위에 기록한 별도 `.cache/profiles/yolo26n/`의 실행 경로에 있다. 반복 벤치마크의 기본 출력 경로는 장치 및 Precision Policy 기준이며 현재 Precision 비교 스크립트는 `--output` 생략 시 전용 결과 루트 아래에 시각별 디렉터리를 생성한다.
 
 ```text
 .cache/benchmarks/
@@ -336,18 +334,93 @@ CSV의 1,000개 `wall_clock_ms` 값을 평균한 결과 **36.978 ms**이며 JSON
 - 이미지 디코딩에 실패하면 기존 로컬 파일의 형식과 내용을 확인한다.
 - 샌드박스의 CUDA 오류 999는 [일반 SSH와 샌드박스의 장치 접근 차이](cuda_basics.md#실행-환경-비교-및-원인-판단)를 확인한다.
 - 출력 충돌이나 저장 오류가 발생하면 프로젝트 내부의 새 출력 경로를 사용하고 JSON과 CSV가 모두 생성됐는지 확인한다.
-- 현재 PATH에서 `command -v nsys` 및 `command -v ncu`로 두 도구를 찾지 못했다. 커널 추적은 수행하지 않았으며 실제 TF32 Kernel 선택 여부는 미확인이다.
+- 초기 벤치마크 환경 조회 당시 `command -v nsys` 및 `command -v ncu`로 두 도구를 찾지 못했다. 이후 Nsight Compute로 위의 커널 추적을 수행했으며 두 정책의 TF32 연산 카운터를 확인했다.
 
-## 한계 및 참고 자료
+## 한계
 
 지연 시간 분포는 이 Jetson의 단일 이미지·Batch Size 1·실험별 1개 실행에 한정된다. 영상 스트리밍 처리량이나 입력 다양성의 영향은 별도로 측정해야 한다. 전력 모드와 클럭, 백그라운드 부하 및 열 상태의 영향은 결과에서 분리할 수 없다. 다른 체크포인트와 Ultralytics 버전의 호환성은 미검증이다. 반복 벤치마크는 모델과 이미지 경로를 기록하며 SHA-256은 별도 Raw Output 비교에서 수집한다. 전체 의존성 Lockfile은 없다.
 
 후속 과제는 다음과 같다.
 
-- GPU 커널 추적으로 실제 TF32 연산 사용 여부 확인.
-- 정답 Annotation이 있는 데이터셋에서 정책별 mAP 및 탐지 정확도 평가.
+- 반복 커널 추적과 벤치마크 시점의 부하·클럭 통제를 통한 지연 시간 차이의 원인 분석.
+- COCO val2017 전체 5,000장 및 공식 COCO API 평가, 정책별 반복 정확도 검증. 현재 고정 표본 500장의 내부 평가 결과는 [Lab 04-D](yolo_precision_evaluation.md)에 있다.
 - 반복 측정의 시작·종료 시각을 기록하고 `tegrastats`와 시간 기준을 맞춰 정확한 부하 구간의 자원 사용량 집계.
 
+## 재현 방법
+
+### 통제 벤치마크
+
+재현 명령은 Jetson의 일반 SSH 터미널에서 프로젝트 루트와 기존 `.venv`를 사용한다. `--output`에 새 경로를 지정해 원본을 보존한다.
+
+```bash
+.venv/bin/python -B src/yolo/benchmark.py --help
+benchmark_output=".cache/benchmarks/reproduction_$(date -u +%Y%m%dT%H%M%S)"
+benchmark_args=(--model models/yolo26n.pt --source .cache/samples/bus.jpg
+  --threads 5 --interop-threads 6 --imgsz 640 --conf 0.25 --warmup 10 --iterations 100)
+
+# A · CPU IEEE FP32
+.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
+  --device cpu --precision-policy ieee --output "$benchmark_output/cpu_controlled"
+
+# B · GPU IEEE FP32
+.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
+  --device 0 --precision-policy ieee --output "$benchmark_output/gpu_ieee"
+
+# C · GPU FP32 + cuDNN Convolution TF32 허용
+.venv/bin/python -B src/yolo/benchmark.py "${benchmark_args[@]}" \
+  --device 0 --precision-policy cudnn-conv-tf32 --output "$benchmark_output/gpu_cudnn_tf32"
+
+wc -l "$benchmark_output"/{cpu_controlled,gpu_ieee,gpu_cudnn_tf32}/measurements.csv
+```
+
+100회 반복의 CSV는 헤더를 포함해 101행이다. `summary.json`에서 실제 Predictor 장치와 최초 관찰 Tensor의 장치가 A에서 `cpu`, B·C에서 `cuda:0`이고 dtype이 모두 `torch.float32`인지 확인한다. 입력 Shape, 공통 설정 및 정책별 Getter도 함께 대조한다.
+
+### Raw Output 및 최종 Detection 비교
+
+재현 시 비교 스크립트는 전용 결과 루트 아래의 새 경로를 사용한다.
+
+```bash
+.venv/bin/python -B src/yolo/compare_precision.py \
+  --device 0 --threads 5 --interop-threads 6 --warmup 10 \
+  --output ".cache/benchmarks/yolo26n_precision_comparison/reproduction_$(date -u +%Y%m%dT%H%M%S)"
+```
+
+### GPU IEEE FP32 1,000회 반복 자원 측정
+
+`summary.json`에 기록된 실행 명령은 다음과 같다. 아래 명령은 기존 기록이며, 향후 재현 시에는 `--output`에 새로운 경로를 지정한다.
+
+```bash
+.venv/bin/python src/yolo/benchmark.py \
+  --device 0 --precision-policy ieee --threads 5 --interop-threads 6 \
+  --warmup 10 --iterations 1000 \
+  --output .cache/benchmarks/yolo26n_gpu_ieee_resources_20261217_194058
+```
+
+### TF32 커널 추적 재현 및 집계
+
+원본 `metadata.json`의 `command`에는 [profile_tf32.py](../src/yolo/profile_tf32.py)를 `.venv/bin/python`으로 호출한 명령이 있다. Nsight Compute를 통해 정책별 `--precision-policy ieee` 및 `--precision-policy cudnn-conv-tf32`와 각각 새 `--output` 디렉터리를 지정하고, NVTX 범위 `yolo26n_forward`의 `sm__ops_path_tensor_src_tf32_dst_fp32.sum` 카운터를 수집한다. 당시 Nsight Compute 외부 호출의 전체 명령과 도구 버전은 원본 metadata에 기록되지 않았다. 향후 프로파일링에 관리자 권한이 필요하면 개발 규칙에 따라 별도 승인을 받는다.
+
+기존 CSV의 집계는 프로젝트 루트에서 다음 읽기 전용 명령으로 재현할 수 있다.
+
+```bash
+python3 -B - <<'PYTHON'
+import csv
+from pathlib import Path
+
+root = Path(".cache/profiles/yolo26n")
+metric = "sm__ops_path_tensor_src_tf32_dst_fp32.sum"
+for name in ("ieee_xlpMV9qU", "tf32_qbJGtyXB"):
+    with (root / name / "kernels.csv").open() as file:
+        reader = csv.DictReader(line for line in file if line.startswith('"'))
+        counts = [int(row[metric].replace(",", "")) for row in reader if row["ID"]]
+    positive = sum(count > 0 for count in counts)
+    print(name, sum(counts), f"{positive}/{len(counts)}", f"{positive / len(counts):.2%}")
+PYTHON
+```
+
+## 참고 자료
+
+- [COCO Precision Policy 정확도 비교](yolo_precision_evaluation.md)
 - [기존 단일 이미지 추론 기록](yolo_inference.md)
 - [PyTorch 및 YOLO 환경 구성](pytorch_inference.md)
 - [개발 규칙](../AGENTS.md)

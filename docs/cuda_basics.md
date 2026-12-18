@@ -1,5 +1,7 @@
 # Lab 02. Native CUDA Programming
 
+**상태 · Completed**
+
 ## 실험 목적과 연산 구조
 
 Jetson에서 CUDA C++ 프로그램을 직접 컴파일하고 실제 GPU Kernel 실행을 검증한다. Host(CPU)는 입력 준비, 메모리 관리, Kernel 실행 요청과 결과 검증을 담당한다. Device(GPU)는 각 원소에 독립적인 덧셈을 병렬로 처리한다. 같은 식을 CPU에서는 반복문, GPU에서는 스레드 인덱스로 구현해 결과를 대조한다.
@@ -15,17 +17,6 @@ Jetson에서 CUDA C++ 프로그램을 직접 컴파일하고 실제 GPU Kernel �
 3. CUDA 커널을 5개 블록으로 실행한다. 블록당 스레드는 256개이며, 각 스레드는 벡터 원소 하나를 처리한다. 인덱스가 1,025 이상인 스레드는 건너뛴다.
 4. `cudaGetLastError`로 커널 실행 요청 오류를 확인하고, `cudaDeviceSynchronize`로 커널이 끝날 때까지 기다리며 실행 오류를 확인한다.
 5. `cudaMemcpy`로 결과를 CPU에 복사한 뒤, 1,025개 원소를 CPU가 계산한 값과 비교한다. 마지막으로 `cudaFree`로 버퍼를 해제한다.
-
-## 재현 명령
-
-프로젝트 루트에서 실행한다. 컴파일 임시 파일과 실행 파일은 `build/`에 두고, 실행 시 CUDA 디스크 캐시를 비활성화한다.
-
-```bash
-mkdir -p build
-TMPDIR="$PWD/build" /usr/local/cuda/bin/nvcc -arch=sm_87 src/cuda/vector_add.cu -o build/vector_add
-/usr/local/cuda/bin/cuobjdump --list-elf build/vector_add
-CUDA_CACHE_DISABLE=1 ./build/vector_add
-```
 
 ## 실제 실행 결과
 
@@ -71,3 +62,14 @@ PASS: all 1025 GPU results match the CPU calculation.
 ## 검증 범위와 다음 Lab
 
 1,025개 원소의 정수 계산 결과로 GPU Kernel과 결과 복사를 검증했다. CUDA API의 실행 경로를 확인하는 작은 예제이며 처리량과 CPU/GPU 속도 차이는 측정하지 않았다. [Lab 03](docker_basics.md)에서는 같은 바이너리를 Docker 컨테이너에서도 검증한다.
+
+## 재현 명령
+
+프로젝트 루트에서 실행한다. 컴파일 임시 파일과 실행 파일은 `build/`에 두고, 실행 시 CUDA 디스크 캐시를 비활성화한다.
+
+```bash
+mkdir -p build
+TMPDIR="$PWD/build" /usr/local/cuda/bin/nvcc -arch=sm_87 src/cuda/vector_add.cu -o build/vector_add
+/usr/local/cuda/bin/cuobjdump --list-elf build/vector_add
+CUDA_CACHE_DISABLE=1 ./build/vector_add
+```

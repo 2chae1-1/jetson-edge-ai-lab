@@ -1,5 +1,7 @@
 # Lab 01. Jetson Environment Analysis
 
+**상태 · Completed**
+
 ## 실험 목적
 
 NVIDIA Jetson Orin Nano Super의 하드웨어, Linux, CUDA 실행 환경을 파악한다. 이후 CUDA 프로그램, 컨테이너, AI Framework에서 문제가 발생하면 호스트 장치 접근과 사용자 공간 라이브러리의 호환성을 각각 확인할 수 있도록 기준 정보를 기록한다.
@@ -22,6 +24,16 @@ JetPack은 NVIDIA의 Jetson SDK 구성이고, L4T(Jetson Linux)는 커널과 보
 | TensorRT / cuDNN | TensorRT 10.3.0, cuDNN 9.3.0. 설치 패키지 버전 기준 |
 | RAM / 저장 공간 | `MemTotal` 7,802,752 kB. 프로젝트 시작 당시 가용 저장 공간 기록은 34 GB |
 
+## 전력 모드와 시스템 자원
+
+`nvpmodel`의 전력 모드는 CPU 코어 활성화와 CPU·GPU 등의 클럭 상한을 바꿀 수 있다. 로컬 설정 파일에서 `15W`, `25W`, `MAXN_SUPER`, `7W` 프로파일과 기본 설정 `ID=1`(`25W`)을 확인했다. 기본 설정과 실제 적용 중인 모드는 별도 정보이며, Lab 04 측정 당시 적용 모드와 클럭은 기록되지 않았다. 일반 SSH의 `nvpmodel -q`로 현재 모드를 조회할 수 있다. [Jetson Orin Nano 개발 키트 가이드](https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/howto.html)
+
+`tegrastats`는 RAM, SWAP, CPU·GPU 사용률, 온도와 전력 관련 지표를 확인하는 도구다. 부하 분석에서는 수집 시각과 구간을 기록해야 지연 시간과 자원 상태를 연결할 수 있다. Lab 04의 유휴 상태 관측 및 별도 GPU IEEE FP32 1,000회 부하 자원 측정은 [벤치마크 문서](../yolo_benchmark.md#하드웨어-자원-관측)에 기록했다. [NVIDIA Tegrastats 문서](https://docs.nvidia.com/jetson/archives/r36.4.4/DeveloperGuide/AT/JetsonLinuxDevelopmentTools/TegrastatsUtility.html)
+
+## 검증 범위와 다음 Lab
+
+보드·OS·CPU·설치 버전은 로컬 조회, GPU 식별과 연산 가능 여부는 기존 일반 SSH 실행 기록에 근거한다. TensorRT 엔진 실행은 미검증이다. Lab 04에서 GPU IEEE FP32 추론 중 시스템 자원을 관측했으며, 과거 통제 벤치마크의 정확한 실행 구간과 전력 모드·클럭은 미확인이다. [Lab 02](../cuda_basics.md)에서는 정수 Vector Addition으로 GPU 장치 초기화부터 결과 검증까지 확인한다.
+
 ## 읽기 전용 확인 방법
 
 아래 명령은 보드와 OS, 설치 패키지, 자원 상태를 확인한다. `nvcc --version`은 컴파일러의 버전을 보여 주므로 GPU 연산 여부는 CUDA 프로그램의 실제 실행으로 확인한다.
@@ -37,13 +49,3 @@ dpkg-query -W nvidia-l4t-core libnvinfer10 libcudnn9-cuda-12
 free -h
 df -h .
 ```
-
-## 전력 모드와 시스템 자원
-
-`nvpmodel`의 전력 모드는 CPU 코어 활성화와 CPU·GPU 등의 클럭 상한을 바꿀 수 있다. 로컬 설정 파일에서 `15W`, `25W`, `MAXN_SUPER`, `7W` 프로파일과 기본 설정 `ID=1`(`25W`)을 확인했다. 기본 설정과 실제 적용 중인 모드는 별도 정보이며, Lab 04 측정 당시 적용 모드와 클럭은 기록되지 않았다. 일반 SSH의 `nvpmodel -q`로 현재 모드를 조회할 수 있다. [Jetson Orin Nano 개발 키트 가이드](https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/howto.html)
-
-`tegrastats`는 RAM, SWAP, CPU·GPU 사용률, 온도와 전력 관련 지표를 확인하는 도구다. 부하 분석에서는 수집 시각과 구간을 기록해야 지연 시간과 자원 상태를 연결할 수 있다. Lab 04에서 전달받은 유휴 상태 관측 범위와 한계는 [벤치마크 문서](../yolo_benchmark.md#하드웨어-자원-관측)에 기록했다. [NVIDIA Tegrastats 문서](https://docs.nvidia.com/jetson/archives/r36.4.4/DeveloperGuide/AT/JetsonLinuxDevelopmentTools/TegrastatsUtility.html)
-
-## 검증 범위와 다음 Lab
-
-보드·OS·CPU·설치 버전은 로컬 조회, GPU 식별과 연산 가능 여부는 기존 일반 SSH 실행 기록에 근거한다. TensorRT 엔진 실행과 부하 중 시스템 자원은 별도 실험이 필요하다. [Lab 02](../cuda_basics.md)에서는 정수 Vector Addition으로 GPU 장치 초기화부터 결과 검증까지 확인한다.

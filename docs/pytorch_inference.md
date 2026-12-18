@@ -1,5 +1,7 @@
 # Lab 04-A. PyTorch 및 YOLO26n GPU 추론 환경 구성
 
+**상태 · Completed**
+
 ## 실험 목적
 
 Jetson Orin Nano Super의 ARM64 환경에서 JetPack과 호환되는 PyTorch·Torchvision을 설치하고, 프로젝트 단위로 Python 의존성을 관리한다. NumPy 배열을 CUDA Tensor로 전달하고 행렬 곱셈 결과를 검증해 Python 확장 모듈과 GPU 실행 환경이 함께 작동하는지 확인한다. 이후 이 가상환경에서 [YOLO26n CPU·GPU 추론](yolo_inference.md)과 [반복 벤치마크](yolo_benchmark.md)를 완료했다.
@@ -45,7 +47,7 @@ Jetson에서는 ARM64 아키텍처뿐 아니라 JetPack의 CUDA·라이브러리
 
 SSH 환경에서 GUI 창을 띄우지 않는 실험이므로 `opencv-python-headless`와 이를 의존성으로 사용하는 `ultralytics-opencv-headless`를 선택한다. GUI 구성 요소 의존성을 줄일 수 있다. OpenCV 배포판들은 `cv2` 이름을 공유하므로 일반·Headless·contrib 배포판을 혼합하지 않는다. 이 패키지 선택이 OpenCV 자체의 CUDA 가속을 의미하지는 않는다. [OpenCV 패키지 설명](https://pypi.org/project/opencv-python-headless/)을 참고한다.
 
-## 구현 및 환경 재현 방법
+## 구현 방법
 
 관련 파일은 [설치 스크립트](../scripts/setup_yolo_env.sh)와 [의존성 명세](../requirements/yolo-jetson.txt)다. 명세는 검증된 주요 패키지 7개의 버전 고정 목록이며, 모든 전이 의존성·휠 해시·빌드 출처까지 고정한 Lockfile은 아니다.
 
@@ -59,50 +61,6 @@ SSH 환경에서 GUI 창을 띄우지 않는 실험이므로 `opencv-python-head
 6. `pip check`와 주요 패키지 메타데이터 버전 비교를 수행한다. 이 단계는 실제 GPU 연산 검증을 대신하지 않는다.
 
 설치 위치와 추가 인덱스에 영향을 줄 수 있는 사용자 pip 설정은 스크립트에서 배제한다. pip 캐시, `TMPDIR`, `XDG_CACHE_HOME`, virtualenv 데이터는 프로젝트 내부를 사용한다. 모델 다운로드는 스크립트에 포함하지 않는다.
-
-현재 정상 환경에서는 실행할 필요가 없다. 다음 명령은 향후 별도로 다운로드 승인을 받은 새 Jetson 환경의 프로젝트 루트에서 사용자가 실행할 재현 명령이다. 이번 작업에서는 실행하지 않았다.
-
-```bash
-./scripts/setup_yolo_env.sh
-```
-
-중간 실패 시 부분적으로 생성된 `.venv`는 남으며 재실행도 중단된다. 기존 환경과 실패한 새 환경의 구분 및 정리 여부는 사용자가 판단해야 한다. 스크립트는 자동 삭제하지 않는다.
-
-기존 환경의 버전과 의존성만 확인하려면 프로젝트 루트에서 다음 명령을 사용할 수 있다. 패키지를 import하지 않으므로 GPU 초기화나 YOLO 설정 파일 생성을 유발하지 않는다.
-
-```bash
-PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 .venv/bin/python -B -m pip check
-.venv/bin/python -B - <<'PY'
-from importlib import metadata
-from pathlib import Path
-
-for line in Path("requirements/yolo-jetson.txt").read_text().splitlines():
-    if not line or line.startswith("#"):
-        continue
-    name, expected = line.split("==")
-    actual = metadata.version(name)
-    print(f"{name}: 기대={expected}, 실제={actual}")
-    assert actual == expected, name
-PY
-```
-
-## 모델 다운로드 방법
-
-사용자는 YOLO26n 모델 다운로드 성공을 확인했다. 이번 작업에서도 `models/yolo26n.pt` 파일의 존재를 확인했으며 다시 다운로드하거나 로드하지 않았다.
-
-아래 명령은 모델이 없는 환경에서 별도 다운로드 승인을 받은 후 사용할 예시다. 기존 모델이 있으면 다운로드하지 않는다. 체크섬 기준값은 제공되지 않았으므로 무결성을 검증했다고 기록하지 않는다.
-
-```bash
-mkdir -p models
-if [ -e models/yolo26n.pt ] || [ -L models/yolo26n.pt ]; then
-  echo '기존 모델을 유지합니다.'
-else
-  curl --fail --location \
-    https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt \
-    --output models/yolo26n.pt.part && \
-    mv models/yolo26n.pt.part models/yolo26n.pt
-fi
-```
 
 ## CUDA 및 의존성 검증
 
@@ -118,27 +76,6 @@ fi
 | 결과를 NumPy로 반환하고 검증 | PASS |
 | Python 의존성 검사 | PASS (`No broken requirements found.`) |
 | YOLO26n pretrained weights 다운로드 | PASS (`models/yolo26n.pt`) |
-
-일반 SSH 터미널에서 아래 Smoke Test로 같은 검증 흐름을 재현할 수 있다. 장치 이름과 결과 Tensor 장치를 확인하고, 작은 행렬 곱셈 결과를 NumPy의 CPU 기준값과 대조한다.
-
-```bash
-CUDA_CACHE_DISABLE=1 .venv/bin/python -B - <<'PYTEST'
-import numpy as np
-import torch
-
-data = np.array([[1, 2], [3, 4]], dtype=np.float32)
-host_tensor = torch.from_numpy(data)
-assert torch.cuda.is_available()
-print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))
-gpu_tensor = host_tensor.to("cuda:0")
-gpu_result = gpu_tensor @ gpu_tensor
-assert gpu_result.device.type == "cuda"
-np.testing.assert_allclose(gpu_result.cpu().numpy(), data @ data)
-print("PASS: NumPy → PyTorch → CUDA → NumPy")
-PYTEST
-```
-
-스크립트 문법 검사와 주요 의존성 확인에는 `bash -n scripts/setup_yolo_env.sh`, `pip check`를 사용한다. `git check-ignore -v .venv/bin/python .cache/pip/test-cache models/yolo26n.pt`로 Git 제외 규칙을 확인할 수 있다.
 
 ## 트러블슈팅
 
@@ -174,7 +111,78 @@ CFFI는 Python에서 C 인터페이스를 호출하는 데 쓰인다. 이 환경
 - 전이 의존성과 virtualenv.pyz의 버전·해시가 고정되지 않았으며 인덱스 제공 파일도 바뀔 수 있다. 같은 버전 번호만으로 동일 바이너리 재현을 보장하지 않는다.
 - 새 설치 스크립트의 실제 다운로드·설치와 새 환경의 GPU 동작은 미검증이다. 현재 정상 환경을 이용해 설치를 시험하지 않았다.
 - `pip check`는 선언된 의존성 관계 검사이며 바이너리 ABI나 GPU 접근을 보장하지 않는다.
-- 후속 [Lab 04-B](yolo_inference.md)와 [Lab 04-C](yolo_benchmark.md)에서 이 환경으로 추론과 성능 측정을 완료했다.
+- 후속 [Lab 04-B](yolo_inference.md)와 [Lab 04-C](yolo_benchmark.md)에서 이 환경으로 추론과 성능 측정·커널 추적을 완료했다. [Lab 04-D](yolo_precision_evaluation.md)에서는 COCO 500장으로 정확도를 평가했다.
+
+## 재현 방법
+
+### 환경 구성 및 의존성 확인
+
+현재 정상 환경에서는 실행할 필요가 없다. 다음 명령은 향후 별도로 다운로드 승인을 받은 새 Jetson 환경의 프로젝트 루트에서 사용자가 실행할 재현 명령이다. 이번 작업에서는 실행하지 않았다.
+
+```bash
+./scripts/setup_yolo_env.sh
+```
+
+중간 실패 시 부분적으로 생성된 `.venv`는 남으며 재실행도 중단된다. 기존 환경과 실패한 새 환경의 구분 및 정리 여부는 사용자가 판단해야 한다. 스크립트는 자동 삭제하지 않는다.
+
+기존 환경의 버전과 의존성만 확인하려면 프로젝트 루트에서 다음 명령을 사용할 수 있다. 패키지를 import하지 않으므로 GPU 초기화나 YOLO 설정 파일 생성을 유발하지 않는다.
+
+```bash
+PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 .venv/bin/python -B -m pip check
+.venv/bin/python -B - <<'PY'
+from importlib import metadata
+from pathlib import Path
+
+for line in Path("requirements/yolo-jetson.txt").read_text().splitlines():
+    if not line or line.startswith("#"):
+        continue
+    name, expected = line.split("==")
+    actual = metadata.version(name)
+    print(f"{name}: 기대={expected}, 실제={actual}")
+    assert actual == expected, name
+PY
+```
+
+### 모델 다운로드 방법
+
+사용자는 YOLO26n 모델 다운로드 성공을 확인했다. 이번 작업에서도 `models/yolo26n.pt` 파일의 존재를 확인했으며 다시 다운로드하거나 로드하지 않았다.
+
+아래 명령은 모델이 없는 환경에서 별도 다운로드 승인을 받은 후 사용할 예시다. 기존 모델이 있으면 다운로드하지 않는다. 체크섬 기준값은 제공되지 않았으므로 무결성을 검증했다고 기록하지 않는다.
+
+```bash
+mkdir -p models
+if [ -e models/yolo26n.pt ] || [ -L models/yolo26n.pt ]; then
+  echo '기존 모델을 유지합니다.'
+else
+  curl --fail --location \
+    https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt \
+    --output models/yolo26n.pt.part && \
+    mv models/yolo26n.pt.part models/yolo26n.pt
+fi
+```
+
+### CUDA 및 의존성 검증
+
+일반 SSH 터미널에서 아래 Smoke Test로 같은 검증 흐름을 재현할 수 있다. 장치 이름과 결과 Tensor 장치를 확인하고, 작은 행렬 곱셈 결과를 NumPy의 CPU 기준값과 대조한다.
+
+```bash
+CUDA_CACHE_DISABLE=1 .venv/bin/python -B - <<'PYTEST'
+import numpy as np
+import torch
+
+data = np.array([[1, 2], [3, 4]], dtype=np.float32)
+host_tensor = torch.from_numpy(data)
+assert torch.cuda.is_available()
+print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))
+gpu_tensor = host_tensor.to("cuda:0")
+gpu_result = gpu_tensor @ gpu_tensor
+assert gpu_result.device.type == "cuda"
+np.testing.assert_allclose(gpu_result.cpu().numpy(), data @ data)
+print("PASS: NumPy → PyTorch → CUDA → NumPy")
+PYTEST
+```
+
+스크립트 문법 검사와 주요 의존성 확인에는 `bash -n scripts/setup_yolo_env.sh`, `pip check`를 사용한다. `git check-ignore -v .venv/bin/python .cache/pip/test-cache models/yolo26n.pt`로 Git 제외 규칙을 확인할 수 있다.
 
 ## 참고 자료
 

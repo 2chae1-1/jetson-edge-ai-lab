@@ -24,6 +24,8 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Planned | [VLM 배포 계획](docs/labs/lab-05-vlm-deployment/README.md) |
 | 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | Planned | [VLM 최적화 계획](docs/labs/lab-06-vlm-optimization/README.md) |
 
+Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
+
 실험별 시작점과 코드 링크는 [Lab 문서 목차](docs/labs/README.md)에서 확인할 수 있다.
 
 ## Lab 04 주요 성과
@@ -34,12 +36,13 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | GPU 검증 | Orin에서 CUDA 행렬 곱셈과 YOLO26n 추론 성공 |
 | 객체 탐지 | CPU와 GPU에서 각각 Person 4개·Bus 1개 탐지, JSON과 시각화 이미지 저장 |
 | 반복 측정 | 조건별 추가 Warm-up 10회와 측정 100회, Intra-op 5 / Inter-op 6 |
-| Precision Policy | IEEE FP32와 cuDNN Convolution TF32 허용 정책을 Getter로 검증 |
-| 수치 비교 | 동일 GPU 모델과 입력으로 Raw Output 1,422,400개 원소의 오차 계산 |
+| Precision Policy | IEEE FP32와 cuDNN Convolution TF32 허용 정책을 Getter로 검증하고 별도 GPU 커널 추적으로 실제 TF32 연산 확인 |
+| 수치 비교 | 동일 GPU 모델과 입력으로 Raw Output 1,422,400개 원소의 오차 계산 및 최종 탐지 5/5 대응 |
+| 정확도 비교 | COCO val2017 고정 표본 500장(seed=0)의 정책별 mAP 평가 완료 |
 
 ## 핵심 벤치마크 결과
 
-YOLO26n, Batch Size 1, 실제 입력 640 × 640, FP32 Tensor 조건에서 메모리 이미지의 `predict()` 호출을 측정했다.
+YOLO26n, Batch Size 1, 실제 입력 640 × 640, FP32 Tensor, Intra-op 5 / Inter-op 6 조건에서 메모리 이미지의 `predict()` 호출을 측정했다. 최초 호출 이후 추가 Warm-up 10회와 통계용 반복 100회를 조건별로 수행했다.
 
 | 실험 | Mean Wall-clock | P95 | CV |
 | --- | ---: | ---: | ---: |
@@ -47,14 +50,27 @@ YOLO26n, Batch Size 1, 실제 입력 640 × 640, FP32 Tensor 조건에서 메모
 | GPU IEEE FP32 | 37.081 ms | 38.218 ms | 1.63% |
 | GPU cuDNN TF32 허용 | 39.214 ms | 43.161 ms | 3.34% |
 
-IEEE FP32에서 GPU Speedup은 약 **20.30×**였다. 이번 실행에서 cuDNN Conv TF32 허용 조건의 평균 지연 시간은 GPU IEEE FP32보다 **5.75%** 높았다. 실제 TF32 Kernel 사용 여부는 미확인이다. 측정 경계, 단계별 시간, 출력 오차 및 자원 관측 범위는 [Lab 04-C 실험 문서](docs/yolo_benchmark.md)에 기록했다.
+IEEE FP32에서 GPU Speedup은 약 **20.30×**였다. 당시 cuDNN Conv TF32 허용 조건의 평균 지연 시간은 GPU IEEE FP32보다 **5.75%** 높았다. 후속 커널 추적에서 실제 TF32 연산을 확인했으며, 과거 지연 시간 증가의 원인은 확정하지 못했다. 측정 경계, 단계별 시간, 출력 오차와 자원 관측은 [Lab 04-C 실험 문서](docs/yolo_benchmark.md)에 기록했다.
+
+## TF32 연산 및 정확도 검증
+
+별도 GPU 단일 Forward의 Nsight Compute 커널 추적에서 IEEE 정책의 TF32 연산 수는 0, TF32 허용 정책은 5,495,586,816이었다. TF32 연산 수가 양수인 커널 실행은 76/434회(17.51%)였다. 이 비율은 커널 실행 개수 기준이다. 실행 시간과 전체 연산량 중 TF32의 비율을 뜻하지 않는다. 프로파일링 시간은 성능 비교에서 제외했다. [커널 추적 상세](docs/yolo_benchmark.md#tf32-커널-추적)
+
+COCO val2017의 고정 표본 500장(seed=0)을 두 GPU 정책으로 각각 한 번씩 평가했다. 원본 JSON의 0~1 범위 mAP는 다음과 같다.
+
+| 지표 | GPU IEEE FP32 | GPU cuDNN Conv TF32 허용 |
+| --- | ---: | ---: |
+| mAP50 | 0.5743631165573708 | 0.5742889488408187 |
+| mAP50-95 | 0.4179273757096047 | 0.41769404345649624 |
+
+mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼센트포인트)였다(원시값 -0.00023333225310845362). Ultralytics 내부 평가 결과이며 공식 COCO API는 실행하지 않았다. 정책별 1회 평가에서 관측한 차이로 통계적 유의성이나 일반적인 정확도 동등성을 판단할 수 없다. [Lab 04-D 정확도 평가 상세](docs/yolo_precision_evaluation.md)
 
 ## 저장소 구성
 
 | 경로 | 용도 |
 | --- | --- |
 | [docs/](docs/), [docs/labs/](docs/labs/) | 실험 문서와 Lab 목차 |
-| [src/cuda/](src/cuda/), [src/yolo/](src/yolo/) | CUDA Vector Addition, YOLO 추론·반복 측정·수치 비교 |
+| [src/cuda/](src/cuda/), [src/yolo/](src/yolo/) | CUDA Vector Addition, YOLO 추론·반복 측정·정밀도 비교·커널 추적·정확도 평가 |
 | [scripts/](scripts/), [requirements/](requirements/) | Docker·Python 환경 재현 스크립트와 주요 의존성 |
 | `models/`, `.cache/`, `build/` | 로컬 모델, 입력·실험 결과, 컴파일 산출물. Git 제외 |
 | `runs/` | 이전 CLI Smoke Test의 로컬 출력 |
@@ -63,4 +79,4 @@ IEEE FP32에서 GPU Speedup은 약 **20.30×**였다. 이번 실행에서 cuDNN 
 
 ## 다음 실험
 
-[Lab 05](docs/labs/lab-05-vlm-deployment/README.md)에서 8GB Jetson에 적합한 VLM을 선정하고 이미지 질의응답의 기준 성능과 병목을 확인할 계획이다. [Lab 06](docs/labs/lab-06-vlm-optimization/README.md)에서는 해당 기준선을 바탕으로 정밀도, 메모리 및 실행 경로 최적화를 비교할 계획이다.
+[Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 8GB Jetson에 적합한 VLM을 선정하고 이미지 질의응답의 기준 성능과 병목을 확인할 계획이다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)에서는 해당 기준선을 바탕으로 정밀도, 메모리 및 실행 경로 최적화를 비교할 계획이다.
