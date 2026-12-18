@@ -2,7 +2,7 @@
 
 ## 실험 목적과 현재 상태
 
-[benchmark.py](../src/yolo/benchmark.py)는 한 장의 이미지를 메모리에 읽고 프로세스마다 모델 인스턴스 하나를 재사용해 지연 시간 분포를 측정한다. CPU와 GPU를 별도 프로세스로 실행해 장치와 연산 정책에 따른 차이를 확인했다. Jetson에서 조건별 100회 반복 측정 3건을 완료했으며, 별도 GPU 실험에서 정책별 Raw Output의 수치 오차를 비교했다. 아래 결과는 2026-12-17 UTC에 저장된 실험 기록을 읽어 대조했다.
+[benchmark.py](../src/yolo/benchmark.py)는 한 장의 이미지를 메모리에 읽고 프로세스마다 모델 인스턴스 하나를 재사용해 지연 시간 분포를 측정한다. CPU와 GPU를 별도 프로세스로 실행해 장치와 연산 정책에 따른 차이를 확인했다. Jetson에서 조건별 100회 반복 측정 3건을 완료했으며, 별도 GPU 실험에서 정책별 Raw Output의 수치 오차를 비교했다. 이후 GPU IEEE FP32 1,000회 반복과 `tegrastats` 자원 관측, 두 GPU 정책의 최종 Detection 비교를 추가했다. 아래 결과는 2026-12-17~18 UTC에 저장된 실험 기록을 읽어 대조했다.
 
 ## 초기 탐색 벤치마크
 
@@ -196,7 +196,7 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 | `feats[1]` | (1, 128, 40, 40) | 204,800 | 0.2471410632 | 0.0006167518 | 0.0018378251 | 0.9999959452 | `False` |
 | `feats[2]` | (1, 256, 20, 20) | 102,400 | 0.0700294971 | 0.0006196432 | 0.0018236324 | 0.9999977049 | `False` |
 
-전체 벡터의 방향은 매우 유사했고, 가장 큰 원소 차이는 `feats[1]`에서 관측됐다. 이 지표의 단위는 각 Raw Tensor의 값 범위를 따르므로 `boxes` 오차를 원본 이미지의 픽셀 좌표 차이로 해석할 수 없다. GPU 정책 간 후처리된 Detection의 일치 여부와 데이터셋의 mAP는 각각 별도 검증이 필요하다. 정책별 출력을 고정 순서로 한 번씩만 수집했고 결정론적 연산도 활성화하지 않았으므로 실행 순서와 동일 정책 내 비결정성의 영향을 분리할 수 없다.
+전체 벡터의 방향은 매우 유사했고, 가장 큰 원소 차이는 `feats[1]`에서 관측됐다. 이 지표의 단위는 각 Raw Tensor의 값 범위를 따르므로 `boxes` 오차를 원본 이미지의 픽셀 좌표 차이로 해석할 수 없다. GPU 정책 간 후처리된 Detection의 일치 여부는 아래 추가 실험에서 확인했고, 데이터셋의 mAP는 후속 검증이 필요하다. 정책별 출력을 고정 순서로 한 번씩만 수집했고 결정론적 연산도 활성화하지 않았으므로 실행 순서와 동일 정책 내 비결정성의 영향을 분리할 수 없다.
 
 재현 시 비교 스크립트는 전용 결과 루트 아래의 새 경로를 사용한다.
 
@@ -206,7 +206,33 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
   --output ".cache/benchmarks/yolo26n_precision_comparison/reproduction_$(date -u +%Y%m%dT%H%M%S)"
 ```
 
+## Precision Policy별 최종 Detection 비교 (추가 실험)
+
+2026-12-18 00:59 UTC에 시작한 추가 비교의 결과는 `.cache/benchmarks/yolo26n_precision_comparison/detections_20261218_005901_198733/comparison.json`에 있다. 실행 명령은 JSON의 `command`에 기록된 `.venv/bin/python src/yolo/compare_precision.py`이며 기본 인자를 사용했다. 위 Raw Output 비교와 동일한 FP32 CUDA 입력, 모델 및 정책 순서로 실행했다. JSON에서 입력과 모델 파라미터·버퍼의 SHA-256이 두 정책에서 일치하고, 실제 장치는 `cuda:0`, dtype은 `torch.float32`, 정책별 Warm-up Forward는 11회, 출력 수집은 1회였음을 확인했다.
+
+수집한 Forward 결과에 최초 `predict()`의 `DetectionPredictor.postprocess()`와 `finalize_results()`를 적용했다. 후처리 설정은 `conf=0.25`, `iou=0.5`, `max_det=1000`, `agnostic_nms=False`이며 두 정책 모두 `postprocess_nms_bypassed=False`로 기록됐다. 최종 Bounding Box는 원본 이미지(810 × 1080) 기준 `xyxy` 픽셀 좌표로 비교했다.
+
+정책 간 동일 클래스이며 IoU(Intersection over Union) ≥ 0.5인 후보를 IoU 내림차순으로 정렬하고, 아직 대응되지 않은 양쪽 탐지만 순차적으로 연결하는 greedy 일대일 대응을 적용했다. IoU가 같으면 IEEE 정책의 인덱스, cuDNN Convolution TF32 허용 정책의 인덱스 순으로 정렬한다. 대응 기준 IoU와 후처리 NMS의 IoU 설정은 별개의 값이다.
+
+| 지표 | GPU IEEE FP32 | GPU cuDNN Conv TF32 허용 |
+| --- | ---: | ---: |
+| 사람 (`person`) | 4 | 4 |
+| 버스 (`bus`) | 1 | 1 |
+| 전체 Detection | 5 | 5 |
+| 미대응 Detection | 0 | 0 |
+
+| 대응 쌍 비교 지표 | 결과 |
+| --- | ---: |
+| 일대일 대응 수 | 5/5 |
+| 최소 IoU | 0.9907825 |
+| 최대 좌표 절대 차이 (전체 대응 쌍의 `xyxy` 성분 기준) | 1.119140625 px |
+| 최대 Confidence 절대 차이 | 0.0004454851 |
+
+단일 `bus.jpg`에서 최종 탐지 5개 모두 같은 클래스의 Bounding Box에 대응됐으며 위치와 Confidence 차이가 작았다. 대응 IoU는 두 정책의 탐지 결과 사이에서 계산했다. 정답 Annotation과의 비교, mAP 및 데이터셋 정확도 평가는 수행하지 않았다. 입력과 모델의 동일성, Getter 및 수치 비교 결과를 확인했으나 실제 TF32 Kernel 사용 여부는 미확인이다.
+
 ## 하드웨어 자원 관측
+
+### 기존 통제 실험의 유휴 상태 기록
 
 제공된 `tegrastats` 실험 기록에는 실행 전후 유휴 상태에서 관측한 다음 범위가 있다. 로컬에서 해당 원본 로그는 확인하지 못했다.
 
@@ -218,11 +244,46 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 | CPU 온도 / GPU 온도 | 약 46–48°C / 48–50°C |
 | 전력 | 약 3 W |
 
-이 Snapshot은 실행 전후의 유휴 상태를 보여 준다. 벤치마크 중 GPU 사용률·전력·온도 시계열은 미측정이며, 세 JSON의 `power_mode_clocks_temperature`도 `미측정`이다. 다음 측정에서는 벤치마크와 동시에 `tegrastats`를 수집하고 시각을 맞춰 지연 시간과 자원 상태를 비교할 수 있다.
+이 Snapshot은 실행 전후의 유휴 상태를 보여 준다. 기존 조건별 100회 통제 실험 중 GPU 사용률·전력·온도 시계열은 미측정이며, 세 JSON의 `power_mode_clocks_temperature`도 `미측정`이다.
+
+### GPU IEEE FP32 1,000회 반복 자원 측정 (추가 실험)
+
+GPU IEEE FP32 조건에서 반복 횟수를 1,000회로 늘려 별도로 실행하고 `tegrastats` 로그의 자원 상태를 대조했다. 기존 A·B·C 통제 실험의 통계와 구분한다. `summary.json`의 실제 장치 및 입력 Tensor 장치는 `cuda:0`, GPU 이름은 `Orin`이며 모든 FP32 정책 Getter는 `ieee`였다. 모델·입력, FP32 dtype, 640 × 640 입력, 배치 1, `rect=False`, `conf=0.25`, 최초 호출 1회, 추가 Warm-up 10회 및 스레드 5/6은 기존 통제 실험의 GPU IEEE 조건과 동일하다. 패키지 버전도 통제 실험과 일치한다.
+
+원본 기록은 다음 두 경로에 있다.
+
+- 자원 시계열: `.cache/benchmarks/yolo26n_resources_20261217_194053/tegrastats.log`
+- 반복 측정: `.cache/benchmarks/yolo26n_gpu_ieee_resources_20261217_194058/` (`summary.json`, `measurements.csv`)
+
+`summary.json`에 기록된 실행 명령은 다음과 같다. 재현 시에는 새로운 출력 경로를 사용한다.
+
+```bash
+.venv/bin/python src/yolo/benchmark.py \
+  --device 0 --precision-policy ieee --threads 5 --interop-threads 6 \
+  --warmup 10 --iterations 1000 \
+  --output .cache/benchmarks/yolo26n_gpu_ieee_resources_20261217_194058
+```
+
+CSV의 1,000개 `wall_clock_ms` 값을 평균한 결과 **36.978 ms**이며 JSON의 평균(36.97844258699956 ms)과 일치한다. 반복 Wall-clock 합계는 약 36.978초다. JSON의 `started_at_utc`는 2026-12-18 00:41:07.927189 UTC(현지 시각 2026-12-17 19:41:07.927189)이며 이미지 로딩 직전 시각이다. 통계용 반복의 정확한 시작·종료 시각은 저장되지 않았다.
+
+`tegrastats.log`에서 부하의 변화와 반복 소요 시간을 근거로 현지 시각 **2026-12-17 19:41:12~19:41:50**을 추정 부하 구간으로 사용했다. 양 끝 초에 해당하는 표본을 모두 포함한 190개 로그 행을 집계했다. 정확한 `tegrastats` 실행 명령은 기록에 없으며, 로그 행의 시간 분포는 약 200 ms 간격에 해당한다.
+
+| 자원 지표 | 추정 부하 구간의 관측값 |
+| --- | ---: |
+| GPU 사용률 (`GR3D_FREQ`) 평균 | 64.58% |
+| 시스템 RAM 사용량 최대 | 3,272 MB |
+| GPU 온도 (`gpu@`) 최대 | 50.562°C |
+| 보드 입력 전력 (`VDD_IN`) 평균 | 8.27426 W |
+| 보드 입력 전력 (`VDD_IN`) 최대 | 8.580 W |
+| Swap 사용량 | 0 MB |
+
+평균은 선택 구간의 표본에 대한 산술평균이다. `VDD_IN`은 각 로그 행의 `/` 앞 현재 전력값(mW)을 사용하고 1,000으로 나눠 W로 환산했다. GPU 사용률과 온도는 GPU 부하 상태를 보여 주며 RAM과 보드 입력 전력은 시스템 전체 측정값이다. 모델 또는 GPU 단독의 메모리·전력으로 귀속할 수 없다.
+
+추정 구간에는 초기화·Warm-up·반복 종료 전후의 표본이 포함될 수 있다. 개별 추론과 자원 표본의 시간 대응은 미확인이다. 이 결과는 GPU IEEE FP32 실행 중의 자원 상태를 관측한 것으로, 기존 세 통제 실험 또는 다른 정책의 자원 사용량과 직접 비교할 수 없다. 추가 실행의 JSON에서도 `power_mode_clocks_temperature`는 `미측정`이며, 이번 외부 로그의 온도·전력 관측과 별도로 실제 전력 모드 및 클럭 설정은 확인하지 않았다.
 
 ## 출력 데이터 구조와 덮어쓰기
 
-다음은 통제 실험의 실제 출력 경로이자 `--output`을 생략했을 때 사용하는 기본 경로다. GPU 벤치마크 기본 경로는 Precision Policy 기준이다.
+다음은 기존 통제 실험과 추가 실험의 실제 출력 경로다. 반복 벤치마크의 기본 출력 경로는 장치 및 Precision Policy 기준이며 현재 Precision 비교 스크립트는 `--output` 생략 시 전용 결과 루트 아래에 시각별 디렉터리를 생성한다.
 
 ```text
 .cache/benchmarks/
@@ -235,8 +296,15 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 ├── yolo26n_gpu_cudnn_tf32/
 │   ├── measurements.csv
 │   └── summary.json
+├── yolo26n_resources_20261217_194053/
+│   └── tegrastats.log
+├── yolo26n_gpu_ieee_resources_20261217_194058/
+│   ├── measurements.csv
+│   └── summary.json
 └── yolo26n_precision_comparison/
-    └── comparison.json
+    ├── comparison.json
+    └── detections_20261218_005901_198733/
+        └── comparison.json
 ```
 
 현재 코드는 결과 파일이 이미 있으면 종료하며, 새 파일도 배타적으로 생성한다. 벤치마크는 CSV와 JSON을 순차 저장하므로 중단 시 CSV만 생길 수 있다. Precision 비교 출력은 전용 결과 루트 또는 그 하위 경로로 제한된다. 결과는 `.gitignore`의 `.cache/` 규칙으로 제외한다.
@@ -258,7 +326,7 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 | `statistics_ms` | 다섯 지연 지표별 `mean`, `median`, `std`, `p95`, `min`, `max`, `fps_from_mean` (FPS만 초당 환산 단위) |
 | `definitions`, `timing_scope` | 계산식, 측정 경계 및 제외 항목 |
 
-`comparison.json`은 `settings`에 모델·이미지 해시, `policies`에 정책별 설정과 모델·입력 검증 결과, `comparison.tree` 및 `comparison.aggregate`에 Tensor별 구조와 전체 오차 지표를 저장한다.
+`comparison.json`은 `settings`에 모델·이미지 해시, `policies`에 정책별 설정과 모델·입력 검증 결과, `comparison.tree` 및 `comparison.aggregate`에 Tensor별 구조와 전체 오차 지표를 저장한다. 최종 Detection 비교를 추가한 JSON의 `detection_comparison`에는 대응 방법과 임계값, 정책별 탐지 목록, 대응 쌍별 IoU·좌표·Confidence 차이 및 미대응 탐지 목록이 기록된다.
 
 ## 검증 결과와 트러블슈팅
 
@@ -268,10 +336,17 @@ Native 모델의 반환값 `forward(input)[1]`에서 NMS·Top-k 이전의 `boxes
 - 이미지 디코딩에 실패하면 기존 로컬 파일의 형식과 내용을 확인한다.
 - 샌드박스의 CUDA 오류 999는 [일반 SSH와 샌드박스의 장치 접근 차이](cuda_basics.md#실행-환경-비교-및-원인-판단)를 확인한다.
 - 출력 충돌이나 저장 오류가 발생하면 프로젝트 내부의 새 출력 경로를 사용하고 JSON과 CSV가 모두 생성됐는지 확인한다.
+- 현재 PATH에서 `command -v nsys` 및 `command -v ncu`로 두 도구를 찾지 못했다. 커널 추적은 수행하지 않았으며 실제 TF32 Kernel 선택 여부는 미확인이다.
 
 ## 한계 및 참고 자료
 
-지연 시간 분포는 이 Jetson의 단일 이미지·Batch Size 1·정책별 1개 실행에 한정된다. 영상 스트리밍 처리량이나 입력 다양성의 영향은 별도로 측정해야 한다. 전력 모드와 클럭, 백그라운드 부하 및 열 상태의 영향은 결과에서 분리할 수 없다. 다른 체크포인트와 Ultralytics 버전의 호환성은 미검증이다. 반복 벤치마크는 모델과 이미지 경로를 기록하며 SHA-256은 별도 Raw Output 비교에서 수집한다. 전체 의존성 Lockfile은 없다.
+지연 시간 분포는 이 Jetson의 단일 이미지·Batch Size 1·실험별 1개 실행에 한정된다. 영상 스트리밍 처리량이나 입력 다양성의 영향은 별도로 측정해야 한다. 전력 모드와 클럭, 백그라운드 부하 및 열 상태의 영향은 결과에서 분리할 수 없다. 다른 체크포인트와 Ultralytics 버전의 호환성은 미검증이다. 반복 벤치마크는 모델과 이미지 경로를 기록하며 SHA-256은 별도 Raw Output 비교에서 수집한다. 전체 의존성 Lockfile은 없다.
+
+후속 과제는 다음과 같다.
+
+- GPU 커널 추적으로 실제 TF32 연산 사용 여부 확인.
+- 정답 Annotation이 있는 데이터셋에서 정책별 mAP 및 탐지 정확도 평가.
+- 반복 측정의 시작·종료 시각을 기록하고 `tegrastats`와 시간 기준을 맞춰 정확한 부하 구간의 자원 사용량 집계.
 
 - [기존 단일 이미지 추론 기록](yolo_inference.md)
 - [PyTorch 및 YOLO 환경 구성](pytorch_inference.md)
