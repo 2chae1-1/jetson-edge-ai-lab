@@ -64,7 +64,7 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 ./.venv-vlm/bin/python -B src/vlm/download_model.py --download
 ```
 
-다운로드된 고정 리비전의 로컬 스냅샷 `models/vlm/hub/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203`에 대상 파일 10개가 존재한다. 최초 추론은 해당 스냅샷을 사용했고, 사전 파일 존재·크기 검사를 통과했다. 다운로드 스크립트에는 위 가중치 SHA-256과의 일치 검사도 포함되어 있다. 가중치 해시 검사 자체의 실행 결과는 추론 JSON에 기록되지 않아 미확인으로 남긴다.
+다운로드된 고정 리비전의 로컬 스냅샷 `models/vlm/hub/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203`에 대상 파일 10개가 존재한다. 최초 추론은 해당 스냅샷을 사용했고, 사전 파일 존재·크기 검사를 통과했다. 다운로드 단계에서 파일 크기·가중치 SHA-256 검증 PASS를 확인했다. 근거는 사용자 제공 터미널 출력이며 추론 `result.json`에는 포함되지 않는다.
 
 ### 최초 추론 구현
 
@@ -138,7 +138,7 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 | 다운로드 및 최초 추론 코드 작성 | 완료 |
 | Python 3.10 구문·컴파일 정적 검사, 공식 메타데이터와 코드·문서 대조 | PASS |
 | 모델 다운로드 및 필수 파일 존재·크기 검사 | 완료 / PASS |
-| 가중치 SHA-256 검사 실행 결과 | 미확인 |
+| 가중치 SHA-256 검사 실행 결과 | PASS (사용자 제공 다운로드 터미널 출력) |
 | 전체 BF16 모델 CUDA 로딩 및 추론 (이번 입력·설정) | PASS |
 | 실제 이미지 토큰 수, 응답 및 CUDA 메모리 기록 | 완료 |
 | 응답 사실성 및 생성 종료 이유 | 미확인 |
