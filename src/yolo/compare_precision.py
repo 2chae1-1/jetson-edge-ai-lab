@@ -1,14 +1,15 @@
-"""동일 YOLO26n 입력의 IEEE/Convolution TF32 허용 정책별 Raw 출력 오차를 비교한다.
+"""동일 YOLO26n 입력의 IEEE/Convolution TF32 허용 정책별 Raw 출력과 최종 탐지를 비교한다.
 
 실행: .venv/bin/python -B src/yolo/compare_precision.py
 기존 benchmark의 첫 predict로 전처리·fusion을 준비하고 동일 모델을 재사용한다.
-Detect.forward 반환값 [1]의 Raw dict를 비교하므로 NMS와 Top-k 출력은 제외한다.
+Detect.forward 반환값 [1]의 Raw dict와 동일 forward의 Predictor 후처리 결과를 비교한다.
 Tensor별 지표와 구조를 JSON에 남기며 전체 집계는 모든 Tensor 원소를 가중한다.
 feats 등 중복 표현도 집계에 포함되므로 탐지 정확도 지표로 해석하지 않는다.
 TF32 허용 Getter는 커널 사용의 증거가 아니다. 커널 프로파일링은 수행하지 않는다.
 """
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -32,7 +33,7 @@ def parse_args(argv=None):
     parser.add_argument("--threads", type=int, default=5)
     parser.add_argument("--interop-threads", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=10, help="정책별 추가 Warm-up 횟수")
-    parser.add_argument("--output", default=str(OUTPUT_ROOT), help="전용 결과 루트 또는 그 하위 디렉터리")
+    parser.add_argument("--output", help="전용 결과 루트의 하위 디렉터리; 기본값은 새 시각별 디렉터리")
     args = parser.parse_args(argv)
     if not (args.device.isascii() and args.device.isdecimal()):
         parser.error("--device는 CUDA GPU 번호여야 합니다. CPU 대체 실행은 지원하지 않습니다.")
@@ -40,7 +41,8 @@ def parse_args(argv=None):
         parser.error("스레드 수는 양수, --warmup은 0 이상이어야 합니다.")
     args.model = resolve_path("models/yolo26n.pt")
     args.source = resolve_path(".cache/samples/bus.jpg")
-    args.output = resolve_path(args.output)
+    default_output = OUTPUT_ROOT / datetime.now(timezone.utc).strftime("detections_%Y%m%d_%H%M%S_%f")
+    args.output = resolve_path(args.output or str(default_output))
     for path in (args.model, args.source):
         if not path.is_file():
             parser.error(f"로컬 파일이 없습니다: {path}. 다운로드하지 않습니다.")
@@ -165,6 +167,60 @@ def compare_outputs(torch, reference, candidate):
     return {"tree": tree, "aggregate": metrics_from_sums(**totals)}
 
 
+def compare_detections(reference, candidate, names, box_iou):
+    """원본 이미지 좌표의 CPU Detection Tensor를 클래스별 IoU로 일대일 대응한다."""
+    iou_threshold = 0.5
+
+    def describe(boxes):
+        detections = []
+        for index, (x1, y1, x2, y2, conf, cls) in enumerate(boxes.tolist()):
+            detections.append({
+                "index": index, "class_id": int(cls), "class_name": names[int(cls)],
+                "xyxy_px": [x1, y1, x2, y2], "confidence": conf,
+            })
+        return {
+            "count": len(detections),
+            "class_counts": dict(sorted(Counter(d["class_id"] for d in detections).items())),
+            "detections": detections,
+        }
+
+    ieee, tf32 = describe(reference), describe(candidate)
+    left, right = ieee["detections"], tf32["detections"]
+    pairs = []
+    if left and right:
+        ious = box_iou(reference[:, :4], candidate[:, :4]).tolist()
+        for i, row in enumerate(ious):
+            for j, iou in enumerate(row):
+                if left[i]["class_id"] == right[j]["class_id"] and iou >= iou_threshold:
+                    pairs.append((-iou, i, j))
+
+    matched_left, matched_right = set(), set()
+    matches = []
+    for negative_iou, i, j in sorted(pairs):
+        if i in matched_left or j in matched_right:
+            continue
+        matched_left.add(i)
+        matched_right.add(j)
+        matches.append({
+            "ieee_index": i, "cudnn_conv_tf32_index": j, "class_id": left[i]["class_id"],
+            "iou": -negative_iou,
+            "box_absolute_difference_xyxy_px": [
+                abs(a - b) for a, b in zip(left[i]["xyxy_px"], right[j]["xyxy_px"])
+            ],
+            "confidence_absolute_difference": abs(left[i]["confidence"] - right[j]["confidence"]),
+        })
+    return {
+        "matching_method": "동일 클래스의 IoU 내림차순 greedy 일대일 대응; 동률은 IEEE, TF32 인덱스 오름차순",
+        "matching_iou_threshold_inclusive": iou_threshold,
+        "box_iou_implementation": "ultralytics.utils.metrics.box_iou (CPU)",
+        "coordinate_format": "원본 이미지의 xyxy 픽셀 좌표",
+        "ieee": ieee, "cudnn-conv-tf32": tf32,
+        "matched_count": len(matches), "matches": matches,
+        "unmatched_ieee": [d for d in left if d["index"] not in matched_left],
+        "unmatched_cudnn_conv_tf32": [d for d in right if d["index"] not in matched_right],
+    }
+
+
 def main():
     args = parse_args()
     cache = PROJECT_ROOT / ".cache"
@@ -186,6 +242,7 @@ def main():
     device = f"cuda:{int(args.device)}"
     import cv2
     import ultralytics
+    from ultralytics.utils.metrics import box_iou
 
     started_at = datetime.now(timezone.utc).isoformat()
     image = cv2.imread(str(args.source))
@@ -212,7 +269,7 @@ def main():
     try:
         model.predict(
             source=image, device=args.device, imgsz=640, conf=0.25, quantize=32, batch=1,
-            rect=False, show=False, save=False, save_txt=False, save_crop=False,
+            rect=False, augment=False, tile=False, show=False, save=False, save_txt=False, save_crop=False,
             save_frames=False, visualize=False, verbose=False, stream=False,
             project=str(args.output.parent), name=args.output.name, exist_ok=True,
         )
@@ -225,10 +282,21 @@ def main():
     tensor = observed["input"]
     if tensor.dtype != torch.float32 or str(tensor.device) != device or list(tensor.shape) != [1, 3, 640, 640]:
         raise RuntimeError(f"입력 FP32/장치/shape 불일치: {tensor.dtype}, {tensor.device}, {tensor.shape}")
-    native = model.predictor.model.model
+    predictor = model.predictor
+    native = predictor.model.model
     baseline_model = verify_model(torch, native, device)
     input_sha256 = tensor_hash(tensor)
-    outputs, policies = {}, {}
+    postprocess_settings = {name: getattr(predictor.args, name) for name in (
+        "conf", "iou", "classes", "agnostic_nms", "max_det", "nms", "tile", "augment",
+    )}
+    postprocess_settings.update({
+        "predictor": type(predictor).__name__,
+        "native_end2end": bool(native.end2end),
+        "backend_end2end": bool(predictor.model.end2end),
+        "head_max_det": native.model[-1].max_det,
+        "head_agnostic_nms": native.model[-1].agnostic_nms,
+    })
+    outputs, detections, policies = {}, {}, {}
     with torch.inference_mode():
         for policy in ("ieee", "cudnn-conv-tf32"):
             requested = set_policy(torch, args, policy)
@@ -255,6 +323,21 @@ def main():
             if not isinstance(result, tuple) or len(result) != 2 or not isinstance(result[1], dict):
                 raise RuntimeError("예상한 Detect.forward의 (decoded, raw_dict) 구조가 아닙니다.")
             outputs[policy] = snapshot(torch, result[1], device)
+            decoded = result[0]
+            if not isinstance(decoded, torch.Tensor) or decoded.ndim != 3 or decoded.shape[0] != 1:
+                raise RuntimeError("예상한 단일 이미지 Detection 출력 구조가 아닙니다.")
+            # 초기 predict의 Predictor와 원본 배치를 재사용하여 실제 후처리를 적용한다.
+            # 설치된 nms.non_max_suppression은 BxNx6 또는 end2end 출력이면 필터링만 수행한다.
+            bypass_nms = decoded.shape[-1] == 6 or predictor.model.end2end
+            final_results = predictor.finalize_results(
+                predictor.postprocess(result, actual_input, predictor.batch[1])
+            )
+            if len(final_results) != 1 or final_results[0].boxes is None:
+                raise RuntimeError("단일 이미지의 최종 Detection Results가 필요합니다.")
+            boxes = final_results[0].boxes.data
+            if boxes.ndim != 2 or boxes.shape[1] != 6 or not torch.isfinite(boxes).all().item():
+                raise RuntimeError("최종 Detection은 유한한 (N, 6) xyxy/conf/class Tensor여야 합니다.")
+            detections[policy] = boxes.detach().cpu().clone()
             state = verify_model(torch, native, device)
             if state != baseline_model or tensor_hash(actual_input) != input_sha256:
                 raise RuntimeError("실험 중 모델 상태 또는 입력 Tensor가 변경되었습니다.")
@@ -266,6 +349,8 @@ def main():
                 "input_device": str(actual_input.device), "model_verification": state,
                 "warmup_forwards": 1 + args.warmup, "collected_forwards": 1,
                 "raw_output_all_tensors_cuda_fp32_finite": True,
+                "decoded_output_shape": list(decoded.shape),
+                "postprocess_nms_bypassed": bool(bypass_nms),
             }
             del result
 
@@ -292,8 +377,12 @@ def main():
             "original_image_shape_hwc": list(image.shape), "policy_order": list(policies),
             "initialization": "IEEE 정책의 benchmark 동일 predict 1회; 동일 fusion 모델과 입력 재사용",
             "output_selector": "native DetectionModel.forward(input)[1]; Detect Raw dict; NMS/Top-k 이전",
+            "detection_postprocess": postprocess_settings,
         },
         "policies": policies, "comparison": compare_outputs(torch, outputs["ieee"], outputs["cudnn-conv-tf32"]),
+        "detection_comparison": compare_detections(
+            detections["ieee"], detections["cudnn-conv-tf32"], predictor.model.names, box_iou
+        ),
         "definitions": {
             "reference": "GPU IEEE FP32", "candidate": "GPU FP32 + cuDNN Convolution TF32 허용 정책",
             "maximum_absolute_error": "max(abs(candidate-reference))",
@@ -307,7 +396,7 @@ def main():
             "tf32_kernel_usage_verified": False,
             "tf32_kernel_usage": "미확인; Getter는 허용 정책만 입증하며 실제 커널 사용을 입증하지 않음",
             "repeatability": "정책별 출력 1회; 동일 정책 반복 오차 및 실행 순서 영향은 미측정",
-            "interpretation": "한 이미지 Raw 출력 차이; 데이터셋 정확도 또는 탐지 성능 평가가 아님",
+            "interpretation": "단일 이미지의 Raw 출력 및 최종 Detection 차이; mAP 또는 데이터셋 정확도 평가가 아님",
         },
     }
     serialized = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
