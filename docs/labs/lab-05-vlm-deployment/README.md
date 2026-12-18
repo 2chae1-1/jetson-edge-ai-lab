@@ -569,7 +569,7 @@ Warm-up 이후 세 측정의 CUDA Allocated/Reserved 시작·종료 및 피크 �
 
 ## Lab 05-F. 병목 분석
 
-**상태 · 진행 중 (기존 결과 기반 1차 분석 완료)**
+**상태 · 진행 중 (기존 결과 기반 1차 분석 완료, 단계별 진단 구현 및 실행 전 검증 완료)**
 
 Lab 05-E의 실측값을 기반으로 이미지 처리, Prefill, Decode의 시간과 메모리 비용을 비교하는 것이 목표다. 이번 분석은 저장된 결과와 계측 경계에 근거한다.
 
@@ -586,6 +586,72 @@ Lab 05-E의 실측값을 기반으로 이미지 처리, Prefill, Decode의 시�
 
 Warm-up 이후 CUDA Allocator의 누적 증가는 관측되지 않았지만 시스템 가용 공유 RAM은 최소 480.07 MiB(측정 구간)까지 감소했고 Swap 사용량도 증가했다. 이는 메모리 여유가 제한적인 상황을 보여준다. 측정 구간의 평균 GPU 사용률은 58.56~60.94%였으며, 이러한 구간별 GPU 사용률 표본만으로 연산 병목과 메모리 대역폭 병목을 판정할 수 없다.
 
+### 단계별 진단 구현 및 실행 조건
+
+[benchmark.py](../../../src/vlm/benchmark.py)의 `--diagnose-phases` 옵션과 [inference.py](../../../src/vlm/inference.py)의 선택적 경계 콜백을 사용한다. Lab 05-E와 동일한 고정 리비전, 오프라인 로딩, 전체 `cuda:0`, BF16, Vision/Text SDPA, 배치 1, `bus.jpg` 및 고정 질문, 이미지 토큰 상한 256개, 신규 생성 토큰 상한 64개, Greedy decoding과 KV Cache 조건을 유지한다. 기존 `generate()`의 인자, Streamer 및 EOS 처리 경로를 사용한다. 추가 의존성은 필요하지 않다.
+
+일반 SSH 터미널에서 프로젝트 루트를 기준으로 다음 명령을 실행한다. 한 프로세스에서 모델·Processor를 한 번 로딩하고 Warm-up 1회 및 진단 측정 1회를 순차 실행한다. 옵션을 생략하면 기존 기본 측정 횟수 3회와 요청 단위 peak 측정 방식을 사용한다. `--diagnose-phases`의 기본 측정 횟수는 1회다. Hook은 진단 측정 요청에서만 등록한다.
+
+```bash
+./.venv-vlm/bin/python -B src/vlm/benchmark.py --warmup 1 --runs 1 --diagnose-phases
+```
+
+진단 결과는 `results/vlm/benchmark/diagnostic-*/`의 `result.json`, `resource_samples.csv`, `tegrastats.log`에 저장한다. 기존 `run-*/` 성능 결과는 그대로 보존하며, 진단 시간은 별도 동기화 계측 조건에서 얻은 값으로 기록한다.
+
+### Forward 및 시간 관측 경계
+
+| Hook 대상 | 관측 범위 |
+| --- | --- |
+| `model.model.visual` | Patch Embedding, Vision Blocks, DeepStack Merger, 최종 Patch Merger 전체 |
+| `model.model.language_model` | Text Decoder의 Mask·RoPE 처리, Decoder Layers, KV Cache 구성·갱신, DeepStack 특징 결합, 최종 Normalization |
+| `model` | 전체 모델 forward. 첫 호출에는 텍스트 임베딩, Vision 처리와 멀티모달 결합, Text Decoder, LM Head가 포함됨 |
+
+설치된 Transformers 4.57.6 구현의 `prepare_inputs_for_generation()`은 Prefill 이후 이미지 입력을 전달하지 않는다. 생성 토큰 수가 `N`이면 Vision 1회, 전체 모델 및 Text Decoder 각각 N회(첫 forward 1회, 후속 Decode forward N−1회)를 예상한다. `N=64`인 경우 후속 Decode는 각각 63회다. 진단 시 예상 횟수와 실제 호출 횟수, 부모·자식 호출 시각 및 생성 토큰의 CPU 관측 순서를 검증한다. 첫 전체 모델과 첫 Text Decoder의 입력 형태가 실제 `prompt_tokens`(기존 bus 조건에서 266)에 해당하고 이미지 입력 및 DeepStack 특징이 연결된 경우 첫 멀티모달 forward로 판정한다. 후속 호출은 입력 길이 1 및 이미지·DeepStack 특징 입력 부재를 확인한다. Vision 입력 형태도 실제 `pixel_values` 기록과 대조한다. 관측 결과가 예상과 다르면 실패로 기록한다.
+
+모듈 전후 hook에서 `torch.cuda.synchronize(device)` 후 `perf_counter_ns()`를 기록한다. `phase_diagnostics.forward_calls`에 입력 길이·형태, 부모 호출, 경계 인덱스와 경과 시간을 저장한다. 각 hook은 CPU 메타데이터만 기록하고 `None`을 반환한다. Tensor·출력·KV Cache 객체의 참조를 기록에 남기지 않으며, 요청 정상 반환, 예외 및 인터럽트 시 등록된 handle을 모두 제거한다.
+
+| 요약 항목 | 시간 경계 |
+| --- | --- |
+| `vision_forward` | Vision 모듈 시작~종료. Patch Merger와 Vision 측 DeepStack Merger를 포함 |
+| `first_model_forward` | 첫 전체 멀티모달 모델 forward 시작~종료. Vision, Text Decoder, LM Head 포함 |
+| `first_text_forward` | 첫 Text Decoder forward 시작~종료. LLM 내부의 DeepStack 특징 결합 포함 |
+| `generate_to_first_token_s` | `generate_start`~Streamer의 첫 신규 토큰 CPU 관측. 생성 준비, 첫 전체 모델 forward, 토큰 선택 및 CPU 전달 포함 |
+| `decode_model_forwards` / `decode_text_forwards` | 후속 전체 모델 forward / Text Decoder forward의 횟수·합계·평균·최소·최대 시간 |
+
+첫 Text Decoder forward는 Vision 처리 및 LM Head를 제외한 범위다. 첫 전체 모델 forward와 생성 시작~첫 토큰 관측을 함께 기록해 전체 멀티모달 Prefill의 계측 경계를 구분한다. 각 상위 구간은 하위 구간을 포함하며, Decode 합계는 각 그룹 안의 서로 겹치지 않는 후속 호출에 대해서만 계산한다. 중첩 구간을 합산하거나 TTFT에서 단순 차감하지 않는다. 기존 `decode_s`는 첫 토큰부터 마지막 토큰까지의 Streamer 관측 시간을 유지한다. 상위 시간에는 내부 hook의 동기화·통계 조회 및 초기화 오버헤드가 포함된다. Vision 내부의 개별 Merger 시간은 이 계측 범위에서 분리하지 않는다.
+
+### 단계별 CUDA 메모리 통계
+
+진단 모드에서는 로딩, Warm-up 및 측정을 통틀어 `PhaseObserver` 하나가 peak 초기화를 담당한다. Warm-up에서는 요청 전후의 관측만 수행한다. 진단 측정에는 모델 로딩 이후의 기준 메모리와 함께 CPU 전처리 완료, GPU 전송 완료, 각 모듈 forward 시작·종료, 첫 토큰 CPU 관측 직후, 생성 종료, 응답 처리 및 요청 반환의 경계를 기록한다. 모델 로딩 후와 전체 로딩 후의 값은 `loading.phase_memory`에도 저장한다.
+
+- `boundaries`에는 각 시점의 monotonic 시각, 현재 Allocated/Reserved를 byte 단위로 저장한다.
+- `segments`에는 인접한 두 경계 사이의 최대 Allocated/Reserved와 종료−시작 순증감을 기록한다. 음수 순증감도 보존한다.
+- 각 경계에서 직전 구간 peak를 먼저 저장하고 다음 구간의 통계를 초기화한다. 초기화 직후의 peak와 현재값 일치 여부를 확인한다.
+- `memory_span`과 모듈별 forward span은 포함되는 비중첩 구간 peak의 최댓값으로 집계한다. 모듈 사이의 처리 및 요청 반환 직전 마지막 구간을 포함한다. 진단의 `cuda_after.max_*`에도 복원한 전체 요청 peak를 기록한다.
+- `peak_verified`로 구간 집계 완전성을 표시하며 경계·peak의 정합성 또는 구간 연속성을 확인하지 못하면 해당 집계 peak를 JSON `null`로 기록한다. 실패한 요청의 미완료 forward는 종료 경계와 peak를 `null`로 유지하고, 닫히지 않은 호출과 구간, 오류를 남긴다. 자원 수집은 기존 종료 경로에서 정리한다.
+
+`phase_summary`에는 전처리, GPU 전송, Vision·LLM·첫 전체 모델 forward, 생성 시작~첫 토큰 관측 및 첫 토큰 관측 직후~생성 종료의 메모리 구간도 기록한다. 첫 토큰의 시간은 Streamer에서 관측한 시점이며 해당 메모리 경계는 동기화 후 통계를 읽은 시점이다. 생성 종료 시점에는 `generate()` 내부 KV Cache 등의 참조가 해제됐을 수 있고, 요청 반환 시점에는 공통 요청 함수의 지역 입력·출력 Tensor 참조도 해제된다. Allocator 관측값과 순증감에는 당시 살아 있는 가중치, 입력, 활성값, KV Cache 등의 영향이 함께 반영되므로 모듈 독립 메모리 요구량 또는 메모리 누수로 해석할 수 없다.
+
+### 진단 실행 전 검증 결과
+
+| 검증 항목 | 결과 |
+| --- | --- |
+| VLM Python 파일 6개의 메모리 내 구문 검사 | PASS |
+| 벤치마크·CLI·smoke_test의 `--help` | PASS |
+| 0·음수 반복 횟수, 미정의 옵션의 조기 실패 | PASS (종료 코드 2) |
+| 합성 forward 중첩 시간, 부모·자식 peak, 모듈 사이 및 마지막 구간 peak, 음수 순증감 | PASS |
+| 합성 N=1·3·64의 호출 검증 및 불일치 횟수·입력 형태 거부 | PASS |
+| 누락 구간·peak 초기화 실패 시 집계 미확인 처리 | PASS |
+| 예외·인터럽트·부분 등록 실패 시 hook 제거, 미완료 구간 기록 | PASS |
+| 합성 실행의 단일 로딩, Warm-up hook 비활성, 진단 경로 분리, 결과 저장 및 자원 수집 정리 | PASS |
+| 기본 벤치마크의 요청 단위 단일 reset 및 진단 모드 기본 횟수 | PASS |
+| 공통 생성 함수의 인자·Streamer 전달 및 합성 EOS/토큰 상한 종료 조건 | PASS |
+| 변경 파일 공백 검사 (`git diff --check`) | PASS |
+
+구문 검사는 `./.venv-vlm/bin/python -I -B -S`에서 `compile()`을 사용했다. `./.venv-vlm/bin/python -B src/vlm/benchmark.py --help`와 기존 `inference_cli.py`, `smoke_test.py`의 도움말, 벤치마크의 `--warmup 0`, `--runs -1`, `--runs 0`, 미정의 `--diagnose-phase-invalid` 인자를 검사했다. 합성 검사는 `./.venv-vlm/bin/python -I -B -S`의 표준 라이브러리 및 CPU 합성 객체로 수행했으며 실제 모델·CUDA Runtime·tegrastats를 실행하거나 새 결과 파일을 생성하지 않았다. 실제 GPU 진단 실행과 수치 검증은 미수행 상태다.
+
+추가 CUDA 동기화와 hook은 실행 흐름, 메모리 해제 시점 및 소요 시간에 영향을 줄 수 있다. 단일 고정 입력에 대한 진단 1회는 구간별 비교를 목적으로 하며 장시간 반복 안정성이나 성능 분포의 근거로 사용하지 않는다. 시스템 공유 RAM 여유 부족에 따른 OOM 가능성과 실제 계측 오버헤드는 미확인이다.
+
 ### 목표 대비 미확인 항목
 
 | 분석 대상 | 남은 확인 사항 |
@@ -595,7 +661,7 @@ Warm-up 이후 CUDA Allocator의 누적 증가는 관측되지 않았지만 시�
 | 공유 RAM 및 Swap | 실제 Swap I/O 및 지연 시간 영향, 장시간 반복 또는 긴 문맥에서의 메모리 여유 |
 | 계측 | Streamer·자원 수집의 오버헤드 및 미계측 성능과의 차이 |
 
-TTFT는 Vision 처리와 Prefill, 생성 준비 및 첫 토큰 CPU 관측까지 포함하는 통합 계측값이며 CUDA 메모리 피크와 시스템 자원 집계도 요청 단위다. 이미지 처리·Prefill·Decode 각각의 실행 시간 및 메모리 비교 목표는 부분적으로 충족됐다. 따라서 Lab 05-F와 전체 Lab 05는 진행 중 상태를 유지한다.
+기존 Lab 05-E 실측에서 TTFT는 Vision 처리와 Prefill, 생성 준비 및 첫 토큰 CPU 관측까지 포함하는 통합 계측값이며 CUDA 메모리 피크와 시스템 자원 집계는 요청 단위다. 단계별 진단의 실제 결과를 확보하기 전까지 이미지 처리·Prefill·Decode 각각의 실행 시간 및 메모리 비교 목표는 부분적으로 충족된 상태다. 따라서 Lab 05-F와 전체 Lab 05는 진행 중 상태를 유지한다.
 
 ## 후속 실험 계획
 

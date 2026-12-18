@@ -19,7 +19,12 @@ MAX_IMAGE_TOKENS = 256
 MAX_NEW_TOKENS = 64
 
 
-def mark_time(timestamps, name):
+def mark_time(timestamps, name, checkpoint=None):
+    if checkpoint is not None:
+        now = checkpoint(name)
+        if timestamps is not None:
+            timestamps[name] = now
+        return
     if timestamps is not None:
         timestamps[name] = perf_counter_ns()
 
@@ -90,21 +95,21 @@ def initialize_runtime(result):
     return torch, device
 
 
-def load_model_and_processor(torch, device, result, timestamps=None):
+def load_model_and_processor(torch, device, result, timestamps=None, *, checkpoint=None):
     from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
     result["stage"] = "모델 로딩"
     print("[1/3] 모델 및 프로세서 로딩", flush=True)
     if timestamps is not None:
         torch.cuda.synchronize(device)
-    mark_time(timestamps, "load_start")
+    mark_time(timestamps, "load_start", checkpoint)
     model = Qwen3VLForConditionalGeneration.from_pretrained(
         MODEL_DIR, local_files_only=True, use_safetensors=True, trust_remote_code=False,
         dtype=torch.bfloat16, attn_implementation="sdpa",
         device_map={"": DEVICE}, low_cpu_mem_usage=True, offload_buffers=False,
     ).eval()
     torch.cuda.synchronize(device)
-    mark_time(timestamps, "model_loaded")
+    mark_time(timestamps, "model_loaded", checkpoint)
     result["parameter_devices"] = sorted({str(p.device) for p in model.parameters()})
     result["parameter_dtypes"] = sorted({str(p.dtype) for p in model.parameters()})
     result["buffer_devices"] = sorted({str(b.device) for b in model.buffers()})
@@ -127,15 +132,15 @@ def load_model_and_processor(torch, device, result, timestamps=None):
 
     if timestamps is not None:
         torch.cuda.synchronize(device)
-        mark_time(timestamps, "load_end")
+        mark_time(timestamps, "load_end", checkpoint)
     return model, processor
 
 
-def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=None):
+def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=None, *, checkpoint=None):
     result["stage"] = "전처리"
     if timestamps is None:
         print("[2/3] 단일 이미지 및 질문 전처리", flush=True)
-    mark_time(timestamps, "request_start")
+    mark_time(timestamps, "request_start", checkpoint)
     patch_size = processor.image_processor.patch_size
     merge_size = processor.image_processor.merge_size
     pixels_per_token = (patch_size * merge_size) ** 2
@@ -162,7 +167,7 @@ def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=N
             or image_tokens != int(grid[0].prod().item()) // merge_size**2
             or not 0 < image_tokens <= MAX_IMAGE_TOKENS):
         raise RuntimeError(f"이미지 수 또는 토큰 제한 검증 실패: {image_tokens}")
-    mark_time(timestamps, "preprocess_end")
+    mark_time(timestamps, "preprocess_end", checkpoint)
     inputs = inputs.to(device=device, dtype=torch.bfloat16)
     result["input_tensors"] = {
         name: {"device": str(value.device), "dtype": str(value.dtype), "shape": list(value.shape)}
@@ -172,14 +177,15 @@ def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=N
             or inputs["pixel_values"].dtype != torch.bfloat16):
         raise RuntimeError("CUDA 입력 Tensor 배치 검증 실패")
     torch.cuda.synchronize(device)
-    mark_time(timestamps, "transfer_end")
+    mark_time(timestamps, "transfer_end", checkpoint)
     if timestamps is None:
         print(f"이미지 토큰={image_tokens}, 전체 입력 토큰={result['prompt_tokens']}", flush=True)
 
     return inputs
 
 
-def generate_response(torch, device, model, processor, inputs, result, timestamps=None, streamer=None):
+def generate_response(torch, device, model, processor, inputs, result, timestamps=None, streamer=None,
+                      *, checkpoint=None):
     result["stage"] = "생성"
     if timestamps is None:
         print("[3/3] Greedy decoding", flush=True)
@@ -189,7 +195,7 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
     result["eos_token_ids"] = eos_token_ids
     generation_options = {"streamer": streamer} if streamer is not None else {}
     with torch.inference_mode():
-        mark_time(timestamps, "generate_start")
+        mark_time(timestamps, "generate_start", checkpoint)
         generated = model.generate(
             **inputs, max_new_tokens=MAX_NEW_TOKENS,
             eos_token_id=eos_token_ids,
@@ -199,7 +205,7 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
         )
         mark_time(timestamps, "generate_return")
     torch.cuda.synchronize(device)
-    mark_time(timestamps, "generate_end")
+    mark_time(timestamps, "generate_end", checkpoint)
     new_tokens = generated[:, inputs["input_ids"].shape[1]:]
     result["generated_tokens"] = new_tokens.shape[1]
     result["output_device"] = str(generated.device)
@@ -220,12 +226,13 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
     if (generated.device != device or not 0 < result["generated_tokens"] <= MAX_NEW_TOKENS
             or not result["response"]):
         raise RuntimeError("생성 장치, 토큰 수 또는 응답 검증 실패")
-    mark_time(timestamps, "response_end")
+    mark_time(timestamps, "response_end", checkpoint)
 
 
-def run_request(torch, device, model, processor, image, prompt, result, timestamps=None, streamer=None):
-    inputs = prepare_inputs(torch, device, processor, image, prompt, result, timestamps)
-    generate_response(torch, device, model, processor, inputs, result, timestamps, streamer)
+def run_request(torch, device, model, processor, image, prompt, result, timestamps=None, streamer=None,
+                *, checkpoint=None):
+    inputs = prepare_inputs(torch, device, processor, image, prompt, result, timestamps, checkpoint=checkpoint)
+    generate_response(torch, device, model, processor, inputs, result, timestamps, streamer, checkpoint=checkpoint)
 
 
 def run_inference(image_path: Path, prompt: str, *, result_dir: Path, purpose: str) -> None:
