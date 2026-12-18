@@ -1,15 +1,15 @@
 # Lab 05. On-Device VLM Deployment
 
-**상태 · In Progress (05-A·B·C 완료, 05-D~F 미완료)**
+**상태 · In Progress (05-A~D 완료, 05-E~F 미완료)**
 
-Jetson Orin Nano Super 8GB에서 이미지와 자연어 질문을 입력받아 답변을 생성하는 VLM을 로컬에 배포하는 실험이다. 모델 후보는 Vision Encoder와 LLM의 크기, 이미지당 Vision Token 수, 컨텍스트 길이에 따른 메모리 요구량, ARM64·CUDA Runtime 지원 여부를 기준으로 검토한다. Lab 05-B에서 고정 조건의 최초 GPU 추론 및 한국어 응답 생성에 성공했으며, Lab 05-C에서 두 이미지와 세 질문으로 CLI의 실제 GPU 추론 및 결과 저장을 확인했다.
+Jetson Orin Nano Super 8GB에서 이미지와 자연어 질문을 입력받아 답변을 생성하는 VLM을 로컬에 배포하는 실험이다. 모델 후보는 Vision Encoder와 LLM의 크기, 이미지당 Vision Token 수, 컨텍스트 길이에 따른 메모리 요구량, ARM64·CUDA Runtime 지원 여부를 기준으로 검토한다. Lab 05-B에서 고정 조건의 최초 GPU 추론 및 한국어 응답 생성에 성공했으며, Lab 05-C에서 두 이미지와 세 질문으로 CLI의 실제 GPU 추론 및 결과 저장을 확인했다. Lab 05-D에서는 고정 모델 설정, 설치된 Transformers 소스 및 기존 결과를 대조하여 모델 구조와 토큰 처리 과정을 분석했다.
 
 | Sub Lab | 주제 | 실험 계획 | 상태 |
 | --- | --- | --- | --- |
 | 05-A | Model Selection | 경량 VLM 후보 선정 및 격리 환경 설계 | 완료 |
 | 05-B | Initial Deployment | 로컬 가중치 로드, 실제 모델·Tensor 장치 및 첫 응답 확인 | 완료 |
 | 05-C | Inference Pipeline | 이미지 전처리, 질문 토큰화, Vision Token 결합, 답변 생성까지 구현 | 완료 |
-| 05-D | Model Architecture | Vision Encoder, 연결 모듈, LLM의 입력과 출력 및 메모리 역할 분석 | 미완료 |
+| 05-D | Model Architecture | Vision Encoder, 연결 모듈, LLM의 입력과 출력 및 메모리 역할 분석 | 완료 |
 | 05-E | Performance Benchmark | TTFT(Time to First Token), 생성 Tokens/sec, RAM, GPU 사용률 측정 | 미완료 |
 | 05-F | Bottleneck Analysis | 이미지 처리, Prefill, Decode 구간의 시간 및 메모리 비교 | 미완료 |
 
@@ -252,8 +252,128 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 
 이번 결과는 이미지 두 장과 질문 세 건에서 수행한 기능 검증이다. 정확도 및 성능 벤치마크는 수행하지 않았다. CUDA 최대 Allocated/Reserved는 모델 로딩 직전부터 생성 종료까지 PyTorch CUDA Allocator의 메모리 통계이며 전체 시스템 공유 RAM은 별도로 측정해야 한다. TTFT, Tokens/sec, 실행 시간, 전체 RAM·Swap, GPU 사용률 및 전력은 미측정이고 SDPA 내부 GPU 커널도 미확인이다. 질문 길이와 시스템 가용 RAM에 따라 OOM이 발생할 수 있으며 시스템에서 프로세스를 강제 종료하면 JSON 기록이 누락될 수 있다.
 
+## Lab 05-D. 모델 구조 분석
+
+**상태 · 완료 (로컬 설정 및 구현의 정적 분석, 기존 실측 결과 대조)**
+
+### 목적 및 조사 환경
+
+Qwen3-VL-2B-Instruct의 이미지 처리, Vision Encoder와 LLM의 연결 구조 및 KV Cache의 역할을 분석하여 후속 성능 측정의 근거를 마련한다. Lab 05-B와 동일한 리비전 `89644892e4d85e24eaac8bacfd4f463576704203`의 로컬 스냅샷과 `.venv-vlm`에 설치된 Transformers 4.57.6을 조사했다. 설치 버전은 `.venv-vlm/lib/python3.10/site-packages/transformers-4.57.6.dist-info/METADATA`의 `Version`에서 확인했다. 모델 로딩이나 신규 GPU 추론 없이 기존 BF16·배치 1·Vision/Text SDPA 실행의 JSON 기록을 대조했다.
+
+### 실제 모델 설정
+
+다음 프로젝트 상대 경로의 JSON에서 설정값을 확인했다. `config.json`의 `architectures`는 `Qwen3VLForConditionalGeneration`이다.
+
+- `models/vlm/hub/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203/config.json`
+- `models/vlm/hub/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203/preprocessor_config.json`
+- `models/vlm/hub/models--Qwen--Qwen3-VL-2B-Instruct/snapshots/89644892e4d85e24eaac8bacfd4f463576704203/chat_template.json`
+
+| 구분 | 항목 | `config.json` 설정 키 | 값 |
+| --- | --- | --- | ---: |
+| Vision | 공간 패치 크기 | `vision_config.patch_size` | 16 |
+| Vision | 공간 병합 크기 | `vision_config.spatial_merge_size` | 2 |
+| Vision | 시간축 패치 크기 | `vision_config.temporal_patch_size` | 2 |
+| Vision | 레이어 수 | `vision_config.depth` | 24 |
+| Vision | Hidden 크기 | `vision_config.hidden_size` | 1024 |
+| Vision | FFN 중간 차원 | `vision_config.intermediate_size` | 4096 |
+| Vision | Attention Head 수 | `vision_config.num_heads` | 16 |
+| Vision | 입력 채널 수 | `vision_config.in_channels` | 3 |
+| Vision | 병합 후 출력 차원 | `vision_config.out_hidden_size` | 2048 |
+| Vision | DeepStack 추출 인덱스 | `vision_config.deepstack_visual_indexes` | [5, 11, 17] |
+| Text | 레이어 수 | `text_config.num_hidden_layers` | 28 |
+| Text | Hidden 크기 | `text_config.hidden_size` | 2048 |
+| Text | FFN 중간 차원 | `text_config.intermediate_size` | 6144 |
+| Text | Attention Head 수 | `text_config.num_attention_heads` | 16 |
+| Text | KV Head 수 | `text_config.num_key_value_heads` | 8 |
+| Text | Head 차원 | `text_config.head_dim` | 128 |
+| Text | KV Cache | `text_config.use_cache` | true |
+| Text | 최대 위치 임베딩 설정 | `text_config.max_position_embeddings` | 262144 |
+
+Vision의 Head 차원은 별도 JSON 키가 없으며 `Qwen3VLVisionAttention.__init__()`의 계산식 `1024 ÷ 16 = 64`로 확인했다. Text는 Query Head 16개가 KV Head 8개를 사용하는 GQA(Grouped Query Attention) 구조다. `max_position_embeddings=262144`는 모델 설정값이며, Jetson에서 해당 문맥 길이의 실행 가능성은 미검증이다.
+
+### 이미지 처리 및 LLM 연결
+
+일반적으로 VLM은 이미지를 특징 벡터로 변환하고 질문과 함께 LLM에 전달하여 답변을 생성한다. 조사한 모델의 처리 흐름은 이미지 전처리 → Vision Encoder → Patch Merger → LLM 입력 결합 → Prefill → Decoding 순서이며, 다음은 설치된 구현에서 확인한 내용이다.
+
+| 단계 | 이 모델의 구현 |
+| --- | --- |
+| 이미지 전처리 | `preprocessor_config.json`의 `image_processor_type=Qwen2VLImageProcessorFast`, `patch_size=16`, `merge_size=2`, `temporal_patch_size=2`를 사용한다. `smart_resize()`는 종횡비를 최대한 유지하고 높이·너비를 32의 배수로 조절한다. Lab 05-B·C는 픽셀 범위를 65,536~262,144로 제한했다. |
+| 패치화 | RGB 정규화 후 단일 이미지의 시간축을 복제하여 크기 2를 맞추고, 패치를 평탄화한다. 패치당 입력 차원은 `3 × 2 × 16 × 16 = 1536`이다. |
+| Vision Encoder | `Qwen3VLVisionPatchEmbed`의 Conv3d가 패치를 1024차원으로 변환한다. 위치 임베딩과 Vision RoPE를 적용하고 24개 `Qwen3VLVisionBlock`의 비인과적 Self-Attention과 FFN으로 특징을 추출한다. |
+| Patch Merger | `Qwen3VLVisionPatchMerger`가 인접한 2×2 패치의 특징을 4096차원으로 묶어 MLP로 2048차원까지 투영한다. 병합 후 토큰 수는 병합 전 패치 수의 1/4이다. |
+| LLM 입력 결합 | Chat Template의 `<\|image_pad\|>`를 병합 후 토큰 수만큼 확장한다. `image_token_id=151655`인 위치의 텍스트 임베딩을 이미지 특징으로 교체하는 `masked_scatter()`를 사용한다. 2048차원 멀티모달 입력에 Interleaved MRoPE를 적용하고 Text Decoder의 Causal Self-Attention으로 처리한다. |
+
+Text의 위치 정보는 `text_config.rope_scaling.mrope_interleaved=true` 및 `text_config.rope_scaling.mrope_section=[24,20,20]` 설정과 `Qwen3VLModel.get_rope_index()`, `Qwen3VLTextRotaryEmbedding` 구현에서 확인했다.
+
+설치된 구현의 근거 파일 및 클래스·함수는 다음과 같다. 경로는 프로젝트 루트 기준이다.
+
+- `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen2_vl/image_processing_qwen2_vl.py`의 `smart_resize()`
+- `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen2_vl/image_processing_qwen2_vl_fast.py`의 `Qwen2VLImageProcessorFast._preprocess()`
+- `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen3_vl/processing_qwen3_vl.py`의 `Qwen3VLProcessor.__call__()`
+- `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen3_vl/modeling_qwen3_vl.py`의 `Qwen3VLVisionPatchEmbed`, `Qwen3VLVisionAttention`, `Qwen3VLVisionModel.forward()`, `Qwen3VLVisionPatchMerger`, `Qwen3VLModel.get_image_features()`, `get_placeholder_mask()`, `forward()`, `get_rope_index()`, `Qwen3VLTextRotaryEmbedding`
+- `src/vlm/inference.py`의 `run_inference()`
+
+### DeepStack 연결 구조
+
+최종 Vision 특징은 LLM 입력 임베딩에 사용하고, `vision_config.deepstack_visual_indexes=[5,11,17]`로 지정된 중간 특징은 별도의 Patch Merger를 거쳐 초기 Text Decoder 레이어에 추가로 전달한다.
+
+| Vision 레이어 인덱스 (0부터 시작) | Vision 특징 추출 시점 | LLM 특징 추가 시점 |
+| ---: | --- | --- |
+| 5 | 6번째 레이어 실행 후 | 1번째 레이어 실행 후 |
+| 11 | 12번째 레이어 실행 후 | 2번째 레이어 실행 후 |
+| 17 | 18번째 레이어 실행 후 | 3번째 레이어 실행 후 |
+
+`Qwen3VLTextModel._deepstack_process()`는 이미지 토큰 위치의 Hidden State에 해당 Vision 특징을 원소별로 더하며 시퀀스 길이를 유지한다. 근거는 `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen3_vl/modeling_qwen3_vl.py`의 `Qwen3VLVisionModel.deepstack_merger_list`, `Qwen3VLVisionModel.forward()`, `Qwen3VLTextModel.forward()`, `_deepstack_process()`이다.
+
+### Prefill·Decoding·KV Cache
+
+| 단계 | 역할 및 설치된 구현 |
+| --- | --- |
+| Prefill | 이미지와 텍스트를 포함한 전체 입력을 28개 Text Decoder 레이어에서 처리하고 각 레이어의 Key·Value를 캐시한다. 마지막 입력 위치의 logits로 첫 생성 토큰을 선택한다. |
+| Decoding | 이전 KV Cache와 새 토큰을 이용해 다음 토큰을 자기회귀 방식으로 생성한다. Lab 05-B·C는 `do_sample=False`, `num_beams=1`, `use_cache=True`로 Greedy decoding을 사용했다. |
+| KV Cache | `Qwen3VLTextAttention.forward()`의 `past_key_values.update()`에서 레이어별 Key·Value를 저장하고 재사용한다. 설치된 코드의 기본 경로는 `DynamicCache`이며 `DynamicLayer.update()`에서 새 K·V를 기존 캐시에 연결한다. |
+
+조사한 일반적인 캐시 기반 생성 경로에서는 `Qwen3VLForConditionalGeneration.prepare_inputs_for_generation()`이 Prefill 이후 `cache_position[0] != 0`일 때 `pixel_values`를 `None`으로 설정하므로 이후 토큰 생성에서 Vision Encoder를 재실행하지 않는다. 이는 소스의 실행 경로를 정적으로 확인한 결과이며 실제 호출 횟수와 실행 중 캐시 클래스는 직접 관측하지 않았다.
+
+BF16·배치 크기 1에서 캐시된 토큰당 순수 K/V 텐서 데이터 크기는 `28 레이어 × 2(K,V) × 8 KV Head × 128 Head 차원 × 2 bytes = 114,688 bytes = 112 KiB`로 계산된다. 이는 실제 할당량이나 최대 CUDA 메모리 사용량의 측정값이 아니며 Allocator 오버헤드 및 기타 임시 텐서의 메모리는 별도다.
+
+구현 근거는 다음과 같다.
+
+- `.venv-vlm/lib/python3.10/site-packages/transformers/models/qwen3_vl/modeling_qwen3_vl.py`의 `Qwen3VLTextModel.forward()`, `Qwen3VLTextAttention.forward()`, `Qwen3VLForConditionalGeneration.forward()`, `prepare_inputs_for_generation()`
+- `.venv-vlm/lib/python3.10/site-packages/transformers/generation/utils.py`의 `GenerationMixin._prepare_cache_for_generation()`, `_cache_dependant_input_preparation()`, `_sample()`
+- `.venv-vlm/lib/python3.10/site-packages/transformers/cache_utils.py`의 `DynamicCache`, `DynamicLayer.update()`
+
+### 기존 실측 결과와 구조 대조
+
+| 항목 | bus.jpg | test.jpg |
+| --- | --- | --- |
+| 원본 해상도 (W×H, 기록값) | 810×1080 | 678×452 |
+| 전처리 해상도 (W×H, 계산값) | 416×576 | 608×416 |
+| `image_grid_thw` (실측) | [1, 36, 26] | [1, 26, 38] |
+| `pixel_values.shape` (실측) | [936, 1536] | [988, 1536] |
+| 병합 전 패치 수 (계산) | 1 × 36 × 26 = 936 | 1 × 26 × 38 = 988 |
+| 병합 후 이미지 토큰 (계산 및 실측 일치) | 936 ÷ 2² = 234 | 988 ÷ 2² = 247 |
+| 병합 후 특징 형태 (구조상 예상값) | [234, 2048] | [247, 2048] |
+
+이미지 토큰은 `image_grid_thw`의 세 차원을 곱한 뒤 `spatial_merge_size²`로 나눈 값이다. 전처리 해상도는 원본 크기와 기존 픽셀 제한을 `smart_resize()`의 계산식에 대입하여 구했다. 병합 후 특징 형태는 `Qwen3VLVisionPatchMerger`의 출력 차원 및 토큰 수에 따른 예상값으로, 내부 Tensor를 직접 관측하지 않았다.
+
+| 기존 실행 | 이미지 토큰 | 전체 입력 토큰 | 신규 생성 토큰 | 결과 JSON (프로젝트 상대 경로) |
+| --- | ---: | ---: | ---: | --- |
+| 05-B bus | 234 | 266 | 64 | [`results/vlm/smoke_test/run-4xbaxi2g/result.json`](../../../results/vlm/smoke_test/run-4xbaxi2g/result.json) |
+| 05-C 첫 번째 bus | 234 | 256 | 31 | [`results/vlm/inference/run-ipif20ri/result.json`](../../../results/vlm/inference/run-ipif20ri/result.json) |
+| 05-C 두 번째 bus | 234 | 276 | 4 | [`results/vlm/inference/run-c4l1pmo1/result.json`](../../../results/vlm/inference/run-c4l1pmo1/result.json) |
+| 05-C test | 247 | 279 | 19 | [`results/vlm/inference/run-gdt4_0pc/result.json`](../../../results/vlm/inference/run-gdt4_0pc/result.json) |
+
+전체 입력 토큰(`prompt_tokens`)은 이미지 토큰(`image_tokens`), 질문 및 Chat Template의 특수 토큰을 포함한다. 신규 생성 토큰(`generated_tokens`)은 입력 시퀀스 이후 생성된 토큰 ID 수이며 EOS가 생성된 경우 이를 포함한다. Lab 05-B의 EOS 여부와 정확한 생성 종료 사유는 미확인 상태로 유지한다. 집계 근거는 `src/vlm/inference.py`의 `run_inference()`와 위 결과 JSON이다.
+
+### 검증 결과 및 한계
+
+프로젝트 루트에서 `cat`, `rg`, `nl`로 설정과 소스를 조회하고, `./.venv-vlm/bin/python -I -B -S`에서 Python 표준 라이브러리 `json`, `math`, `pathlib`를 사용해 기존 결과 JSON 4건의 리비전·패치 격자·입력 형태·토큰 수를 계산식과 대조했다. 모델 설정과 설치 구현, 패치/병합 계산 및 기존 실측값의 일치 여부는 PASS다.
+
+실제 중간 Tensor, 실행 중 캐시 클래스, Vision Encoder 호출 횟수, SDPA 내부 GPU 커널, 단계별 시간·메모리 및 병목은 미측정이다. 기존 CUDA 최대 Allocated/Reserved는 모델 로딩부터 생성 종료까지의 최대값으로, 단계별 메모리 분석에는 추가 측정이 필요하다. 이미지 해상도나 입력·생성 길이가 증가하면 활성값 및 KV Cache에 필요한 메모리가 증가할 수 있으며 Jetson의 8GB 공유 RAM에서 OOM 가능성이 있다. 실제 실행 가능한 문맥 길이와 병목은 후속 Lab 05-E~F에서 검증한다.
+
 ## 후속 실험 계획
 
-예상 파이프라인은 이미지 전처리 → Vision Encoder → LLM 입력 결합 → Prefill → Decode다. 기준선에는 모델·Runtime 버전, 이미지 크기와 해상도 처리 방식, 질문·출력 토큰 수, Warm-up과 반복 횟수를 기록할 계획이다. TTFT는 요청 시작부터 첫 출력 토큰까지로 정의하고, 지속 생성 속도는 Decode 구간을 기준으로 측정한다. Jetson의 공유 RAM과 GPU 사용률은 실행 시간과 대응되도록 수집할 계획이다.
+Lab 05-D에서 정적으로 확인한 처리 흐름을 바탕으로 Lab 05-E~F에서 기준 성능과 구간별 병목을 측정한다. 기준선에는 모델·Runtime 버전, 이미지 크기와 해상도 처리 방식, 질문·출력 토큰 수, Warm-up과 반복 횟수를 기록할 계획이다. TTFT는 요청 시작부터 첫 출력 토큰까지로 정의하고, 지속 생성 속도는 Decode 구간을 기준으로 측정한다. Jetson의 공유 RAM과 GPU 사용률은 실행 시간과 대응되도록 수집할 계획이다.
 
 [이전 Lab 04 · YOLO26n](../lab-04-yolo26n/README.md) · [Lab 목차](../README.md) · [다음 Lab 06 · VLM 최적화](../lab-06-vlm-optimization/README.md)
