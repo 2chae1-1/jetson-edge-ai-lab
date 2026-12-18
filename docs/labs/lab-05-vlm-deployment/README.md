@@ -1,14 +1,14 @@
 # Lab 05. On-Device VLM Deployment
 
-**상태 · In Progress (05-A·05-B 완료, 05-C~F 미완료)**
+**상태 · In Progress (05-A·B·C 완료, 05-D~F 미완료)**
 
-Jetson Orin Nano Super 8GB에서 이미지와 자연어 질문을 입력받아 답변을 생성하는 VLM을 로컬에 배포하는 실험이다. 모델 후보는 Vision Encoder와 LLM의 크기, 이미지당 Vision Token 수, 컨텍스트 길이에 따른 메모리 요구량, ARM64·CUDA Runtime 지원 여부를 기준으로 검토한다. Lab 05-B에서 고정 조건의 최초 GPU 추론 및 한국어 응답 생성에 성공했다.
+Jetson Orin Nano Super 8GB에서 이미지와 자연어 질문을 입력받아 답변을 생성하는 VLM을 로컬에 배포하는 실험이다. 모델 후보는 Vision Encoder와 LLM의 크기, 이미지당 Vision Token 수, 컨텍스트 길이에 따른 메모리 요구량, ARM64·CUDA Runtime 지원 여부를 기준으로 검토한다. Lab 05-B에서 고정 조건의 최초 GPU 추론 및 한국어 응답 생성에 성공했으며, Lab 05-C에서 두 이미지와 세 질문으로 CLI의 실제 GPU 추론 및 결과 저장을 확인했다.
 
 | Sub Lab | 주제 | 실험 계획 | 상태 |
 | --- | --- | --- | --- |
 | 05-A | Model Selection | 경량 VLM 후보 선정 및 격리 환경 설계 | 완료 |
 | 05-B | Initial Deployment | 로컬 가중치 로드, 실제 모델·Tensor 장치 및 첫 응답 확인 | 완료 |
-| 05-C | Inference Pipeline | 이미지 전처리, 질문 토큰화, Vision Token 결합, 답변 생성까지 구현 | 미완료 |
+| 05-C | Inference Pipeline | 이미지 전처리, 질문 토큰화, Vision Token 결합, 답변 생성까지 구현 | 완료 |
 | 05-D | Model Architecture | Vision Encoder, 연결 모듈, LLM의 입력과 출력 및 메모리 역할 분석 | 미완료 |
 | 05-E | Performance Benchmark | TTFT(Time to First Token), 생성 Tokens/sec, RAM, GPU 사용률 측정 | 미완료 |
 | 05-F | Bottleneck Analysis | 이미지 처리, Prefill, Decode 구간의 시간 및 메모리 비교 | 미완료 |
@@ -148,16 +148,18 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 
 ## Lab 05-C. 이미지 질의응답 CLI
 
-**상태 · 미완료 (CLI 구현 및 추론 없는 검사 완료, 실제 GPU 기능 검증 대기)**
+**상태 · 완료 (CLI 구현, 입력 오류 검사 및 실제 GPU 기능 검증 완료)**
 
 프로젝트 내부의 이미지 한 장과 자연어 질문을 입력받아 Jetson에서 답변을 생성하는 CLI를 구현했다. [공통 추론 코드](../../../src/vlm/inference.py)를 [이미지 질의응답 CLI](../../../src/vlm/inference_cli.py)와 기존 [기능 검증 스크립트](../../../src/vlm/smoke_test.py)에서 호출한다. Lab 05-B의 고정 리비전, `.venv-vlm` 및 라이브러리 버전 제약, 오프라인 실행, 전체 `cuda:0` BF16 배치, SDPA와 Greedy decoding 조건을 유지하며 CPU/Disk offload를 허용하지 않는다.
 
 ### 실행 방법
 
-프로젝트 루트의 일반 SSH 터미널에서 기존 이미지로 최초 기능 검증을 실행한다.
+2026년 12월 18일 실제 기능 검증에서 기록된 실행 디렉터리는 `/home/linux/jetson-edge-ai-lab`이며, 각 JSON의 `command`에 저장된 명령은 다음과 같다.
 
 ```bash
 ./.venv-vlm/bin/python -B src/vlm/inference_cli.py --image .cache/samples/bus.jpg --question "이미지에 어떤 차량이 있나요?"
+./.venv-vlm/bin/python -B src/vlm/inference_cli.py --image .cache/samples/bus.jpg --question "이미지에서 보이는 차량 종류만 한 단어로 답하세요. 도시나 동력 방식은 추측하지 마세요."
+./.venv-vlm/bin/python -B src/vlm/inference_cli.py --image .cache/samples/test.jpg --question "사진에서 가장 두드러지는 물체가 무엇인지 한국어로 짧게 답하세요."
 ```
 
 - `--image`는 현재 작업 디렉터리 기준 상대 경로 또는 프로젝트 내부 절대 경로를 받는다. 실제 경로(`resolve()`)가 프로젝트 내부인지 확인하고, 파일 존재 여부와 RGB 변환 가능 여부 및 공백만 있는 질문을 모델 로딩 전에 검사한다.
@@ -177,7 +179,7 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 
 `eos_at_token_limit`은 두 종료 조건이 모두 충족되었음을 뜻한다. 어느 조건이 먼저 종료시켰는지는 미확인이다. 과거 Lab 05-B의 결과도 종료 사유 미확인 상태로 유지한다.
 
-### 현재 검증 결과
+### 사전 검증 결과
 
 기존 `.venv-vlm/bin/python -B`로 변경된 Python 파일 3개를 메모리에서 컴파일했으며 CLI 및 기존 기능 검증 스크립트의 `--help`를 실행했다. 입력 오류 검사는 동일한 CLI에서 `--image`와 `--question`을 바꾸어 실행했다.
 
@@ -189,10 +191,66 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 | 프로젝트 외부 경로와 외부를 가리키는 심볼릭 링크 | PASS (종료 코드 1, 사전 확인 실패 기록) |
 | 이미지가 아닌 파일 입력 (`requirements/vlm-jetson.txt`) | PASS (종료 코드 1, 사전 확인 실패 기록) |
 | 오류 실행별 신규 JSON 생성 및 기존 결과 보존 | PASS (실패 결과 6개 확인) |
-| 실제 GPU 추론 및 토큰·종료 조건 기록, 기존 기능 검증 재실행 | 미확인 |
-| 응답 정확성, 성능 측정 | 미측정 |
+| 실제 GPU 추론 및 토큰·종료 조건 기록 | 후속 실제 기능 검증에서 PASS (아래 결과 참조) |
+| 공통 추론 코드 적용 후 기존 Lab 05-B 기능 검증 스크립트 재실행 | 미확인 |
 
-입력 오류 6건은 모델 로딩 단계에 진입하기 전에 실패했다. 실제 GPU 기능 검증은 위 실행 명령을 일반 SSH 터미널에서 수행한 후 결과 JSON의 장치, dtype, SDPA, 토큰 상한 및 종료 조건을 확인해야 한다. 질문 길이와 시스템 가용 RAM에 따라 OOM이 발생할 수 있으며 시스템에서 프로세스를 강제 종료하면 JSON 기록이 누락될 수 있다.
+입력 오류 6건은 모델 로딩 단계에 진입하기 전에 실패했다.
+
+### 실제 GPU 기능 검증 결과
+
+세 실행의 `result.json`에서 동일한 모델·리비전과 다음 실행 조건 및 실제 장치 정보를 확인했다. 모델은 `Qwen/Qwen3-VL-2B-Instruct`, 리비전은 `89644892e4d85e24eaac8bacfd4f463576704203`이며 Lab 05-B에서 다운로드한 로컬 스냅샷을 사용했다.
+
+| 항목 | 세 실행 공통 조건 및 확인 결과 |
+| --- | --- |
+| GPU / CUDA 빌드 / 네이티브 BF16 지원 | Orin / 12.6 / True |
+| PyTorch / Torchvision | 2.8.0 / 0.23.0 |
+| Transformers / Accelerate | 4.57.6 / 1.11.0 |
+| huggingface-hub / Safetensors | 0.36.0 / 0.7.0 |
+| Tokenizers / Pillow | 0.22.2 / 11.3.0 |
+| 전체 파라미터 장치 / dtype | `cuda:0` / `torch.bfloat16` |
+| Buffer 장치 / Device Map | `cuda:0` / `{"": "cuda:0"}` |
+| Vision / Text Attention | `sdpa` / `sdpa` |
+| 입력 Tensor | 모두 `cuda:0`, `pixel_values`는 `torch.bfloat16`, 나머지는 `torch.int64` |
+| 출력 Tensor 장치 | `cuda:0` |
+| 배치 / offload / 로컬 전용 | 1 / `offload=False` / `local_files_only=True` |
+| 이미지 토큰 상한 / 전처리 픽셀 범위 | 256 / 65,536~262,144 (Patch 16, Merge 2, 토큰당 1,024픽셀) |
+| 신규 생성 토큰 상한 / 생성 방식 | 64 / Greedy decoding (`do_sample=False`, `num_beams=1`) |
+| KV Cache | `use_cache=True` |
+
+위 실행 명령의 순서대로 결과를 정리했다. 전체 입력 토큰은 이미지 토큰을 포함하며 신규 생성 토큰은 EOS를 포함한다.
+
+| 항목 | 첫 번째 bus | 두 번째 bus | test |
+| --- | --- | --- | --- |
+| 실행 시작 시각 (UTC) | 2026-12-18 05:15:26.928610 | 2026-12-18 05:19:30.006567 | 2026-12-18 05:22:49.904543 |
+| 이미지 경로 | `.cache/samples/bus.jpg` | `.cache/samples/bus.jpg` | `.cache/samples/test.jpg` |
+| 이미지 크기 (W×H) | 810×1080 | 810×1080 | 678×452 |
+| `image_grid_thw` | `[[1, 36, 26]]` | `[[1, 36, 26]]` | `[[1, 26, 38]]` |
+| 이미지 토큰 (상한 256) | 234 | 234 | 247 |
+| 전체 입력 토큰 | 256 | 276 | 279 |
+| 신규 생성 토큰 (상한 64) | 31 | 4 | 19 |
+| 마지막 토큰 ID | 151645 | 151645 | 151645 |
+| `eos_reached` / `token_limit_reached` | True / False | True / False | True / False |
+| `finish_reason` | `eos` | `eos` | `eos` |
+| CUDA 최대 Allocated (bytes) | 4,318,168,576 | 4,322,482,176 | 4,324,110,848 |
+| CUDA 최대 Reserved (bytes) | 4,383,047,680 | 4,359,979,008 | 4,364,173,312 |
+| 최종 단계 / 상태 | 생성 / PASS | 생성 / PASS | 생성 / PASS |
+| 결과 JSON (로컬) | [run-ipif20ri/result.json](../../../results/vlm/inference/run-ipif20ri/result.json) | [run-c4l1pmo1/result.json](../../../results/vlm/inference/run-c4l1pmo1/result.json) | [run-gdt4_0pc/result.json](../../../results/vlm/inference/run-gdt4_0pc/result.json) |
+
+세 실행 모두 전체 파라미터·Buffer·입력·출력의 CUDA 배치와 BF16 모델, Vision/Text SDPA 설정이 확인되었다. 이미지 및 신규 생성 토큰 수가 각각의 상한 이내였고, 마지막 신규 토큰 ID 151645는 기록된 EOS ID 목록 `[151645, 151643]`에 포함된다. 세 결과 JSON의 저장을 확인했다. 이미지와 결과 파일은 프로젝트 로컬의 `.cache/` 및 `results/`에 저장되며 기존 `.gitignore`로 Git 추적 대상에서 제외된다.
+
+### 생성 응답 및 평가
+
+실행 `PASS`는 GPU 추론 및 결과 기록에 대한 기능 검증 상태다. 아래 응답의 사실성과 질문 지시 준수 여부는 별도로 평가했다.
+
+| 실행 | 실제 응답 | 응답 평가 |
+| --- | --- | --- |
+| 첫 번째 bus | 이미지에 있는 차량은 전기 버스입니다. 이는 마드리드에서 운행 중인 전기 버스입니다. | 도시(마드리드)와 동력 방식(전기)의 사실성 미검증 |
+| 두 번째 bus | 전기차 | 동력 방식을 추측하지 말라는 지시에도 동력 방식을 답해 지시 미준수 |
+| test | 사진에서 가장 두드러지는 물체는 녹색 버스입니다. | 사용자가 실제 이미지의 물체가 녹색 마을버스였다고 확인했다. 사용자 확인을 근거로 색상과 차량 종류가 일치한다고 판단했으며 자동 정확도 평가는 수행하지 않았다. |
+
+### 검증 범위 및 한계
+
+이번 결과는 이미지 두 장과 질문 세 건에서 수행한 기능 검증이다. 정확도 및 성능 벤치마크는 수행하지 않았다. CUDA 최대 Allocated/Reserved는 모델 로딩 직전부터 생성 종료까지 PyTorch CUDA Allocator의 메모리 통계이며 전체 시스템 공유 RAM은 별도로 측정해야 한다. TTFT, Tokens/sec, 실행 시간, 전체 RAM·Swap, GPU 사용률 및 전력은 미측정이고 SDPA 내부 GPU 커널도 미확인이다. 질문 길이와 시스템 가용 RAM에 따라 OOM이 발생할 수 있으며 시스템에서 프로세스를 강제 종료하면 JSON 기록이 누락될 수 있다.
 
 ## 후속 실험 계획
 

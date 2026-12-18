@@ -21,7 +21,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 02 | Native CUDA Programming | CUDA Kernel, GPU Memory, Vector Addition | Completed | [네이티브 CUDA](docs/cuda_basics.md) |
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
-| 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | In Progress (05-A·05-B 완료, 05-C~F 미완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
+| 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | In Progress (05-A·B·C 완료, 05-D~F 미완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
 | 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | Planned | [VLM 최적화 계획](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
@@ -79,4 +79,4 @@ mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼
 
 ## 다음 실험
 
-[Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 VLM 선정과 최초 GPU 추론 검증을 완료했으며, 후속 실험에서 이미지 질의응답의 기준 성능과 병목을 확인할 계획이다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)에서는 해당 기준선을 바탕으로 정밀도, 메모리 및 실행 경로 최적화를 비교할 계획이다.
+[Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 VLM 선정, 최초 GPU 추론 및 이미지 질의응답 CLI의 실제 기능 검증을 완료했다. 두 이미지에 대한 세 실행에서 전체 모델의 CUDA 배치, BF16·Vision/Text SDPA, 이미지 토큰 최대 256개·신규 생성 토큰 최대 64개 제한 및 결과 JSON 저장을 확인했다. 세 실행 모두 PASS였으며 응답의 지시 준수와 사실성은 별도로 평가했다. 정확도·성능 벤치마크는 아직 수행하지 않았다. 후속 실험에서 모델 구조, 기준 성능과 병목을 분석할 계획이다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)에서는 해당 기준선을 바탕으로 정밀도, 메모리 및 실행 경로 최적화를 비교할 계획이다.
