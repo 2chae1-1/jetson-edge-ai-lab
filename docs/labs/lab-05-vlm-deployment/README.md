@@ -146,6 +146,54 @@ Hub 캐시는 `models/vlm/hub/`에 구성한다. 파일 본문은 Hub의 `blobs/
 
 이번 결과는 단일 이미지 기능 검증이며, 다른 이미지 해상도·문맥 길이·생성 길이에서의 실행 가능성은 미검증이다. 입력·생성 토큰 수가 증가하거나 시스템 가용 RAM이 감소하면 8GB 공유 RAM에서 모델 로딩 또는 생성 도중 CUDA OOM이나 시스템 메모리 부족이 발생할 수 있다. 시스템 OOM으로 프로세스가 강제 종료될 경우 JSON 결과를 기록하지 못할 수 있다. 저장 공간, 원격 서버 연결 및 다른 모델의 SDPA 실행 호환성도 후속 실험에서 고려해야 한다.
 
+## Lab 05-C. 이미지 질의응답 CLI
+
+**상태 · 미완료 (CLI 구현 및 추론 없는 검사 완료, 실제 GPU 기능 검증 대기)**
+
+프로젝트 내부의 이미지 한 장과 자연어 질문을 입력받아 Jetson에서 답변을 생성하는 CLI를 구현했다. [공통 추론 코드](../../../src/vlm/inference.py)를 [이미지 질의응답 CLI](../../../src/vlm/inference_cli.py)와 기존 [기능 검증 스크립트](../../../src/vlm/smoke_test.py)에서 호출한다. Lab 05-B의 고정 리비전, `.venv-vlm` 및 라이브러리 버전 제약, 오프라인 실행, 전체 `cuda:0` BF16 배치, SDPA와 Greedy decoding 조건을 유지하며 CPU/Disk offload를 허용하지 않는다.
+
+### 실행 방법
+
+프로젝트 루트의 일반 SSH 터미널에서 기존 이미지로 최초 기능 검증을 실행한다.
+
+```bash
+./.venv-vlm/bin/python -B src/vlm/inference_cli.py --image .cache/samples/bus.jpg --question "이미지에 어떤 차량이 있나요?"
+```
+
+- `--image`는 현재 작업 디렉터리 기준 상대 경로 또는 프로젝트 내부 절대 경로를 받는다. 실제 경로(`resolve()`)가 프로젝트 내부인지 확인하고, 파일 존재 여부와 RGB 변환 가능 여부 및 공백만 있는 질문을 모델 로딩 전에 검사한다.
+- 이미지 토큰 최대 256개, 신규 생성 토큰 최대 64개를 사용한다. 실제 Patch/Merge 크기, 픽셀 제한, 이미지 Grid, 이미지·전체 입력·생성 토큰 수를 기록하고 기존 토큰 수 및 GPU 장치 검사를 적용한다.
+- 답변과 실행별 `results/vlm/inference/run-*/result.json` 경로를 출력한다. JSON에는 실행 명령, 모델 리비전, 이미지 경로·크기·SHA-256, 질문, 라이브러리 버전, 장치·dtype·Attention 검증, 실행 조건, 토큰 수, CUDA 최대 Allocated/Reserved 및 응답을 실행 단계에 따라 기록한다. 입력 검사나 추론 중 Python 예외가 발생하면 실패 단계 및 오류를 기록하고 0이 아닌 종료 코드로 종료한다. 기존 Lab 05-B 실행 명령과 결과 디렉터리는 동일하다.
+
+### 생성 종료 조건 기록
+
+로드한 모델의 생성 설정에서 EOS ID를 읽어 `generate()`에 명시적으로 전달한다. 신규 출력 토큰 ID 전체(`generated_token_ids`)를 특수 토큰 제거 전에 저장하고 `eos_token_ids`, `last_token_id`, `eos_reached`, `token_limit_reached`를 기록한다. 단일 이미지·Greedy decoding 조건에서 마지막 신규 토큰의 EOS 여부와 생성 토큰 수의 상한 도달 여부로 `finish_reason`을 판별한다.
+
+| EOS 도달 | 생성 토큰 상한 도달 | `finish_reason` |
+| --- | --- | --- |
+| 예 | 아니요 | `eos` |
+| 아니요 | 예 | `max_new_tokens` |
+| 예 | 예 | `eos_at_token_limit` |
+| 아니요 | 아니요 | `unknown` |
+
+`eos_at_token_limit`은 두 종료 조건이 모두 충족되었음을 뜻한다. 어느 조건이 먼저 종료시켰는지는 미확인이다. 과거 Lab 05-B의 결과도 종료 사유 미확인 상태로 유지한다.
+
+### 현재 검증 결과
+
+기존 `.venv-vlm/bin/python -B`로 변경된 Python 파일 3개를 메모리에서 컴파일했으며 CLI 및 기존 기능 검증 스크립트의 `--help`를 실행했다. 입력 오류 검사는 동일한 CLI에서 `--image`와 `--question`을 바꾸어 실행했다.
+
+| 검증 항목 | 결과 |
+| --- | --- |
+| Python 구문 및 컴파일 검사 / CLI 도움말 | PASS |
+| `git diff --check` 및 신규 파일 공백 검사 | PASS |
+| 빈 질문, 존재하지 않는 이미지, 디렉터리 입력 | PASS (종료 코드 1, 사전 확인 실패 기록) |
+| 프로젝트 외부 경로와 외부를 가리키는 심볼릭 링크 | PASS (종료 코드 1, 사전 확인 실패 기록) |
+| 이미지가 아닌 파일 입력 (`requirements/vlm-jetson.txt`) | PASS (종료 코드 1, 사전 확인 실패 기록) |
+| 오류 실행별 신규 JSON 생성 및 기존 결과 보존 | PASS (실패 결과 6개 확인) |
+| 실제 GPU 추론 및 토큰·종료 조건 기록, 기존 기능 검증 재실행 | 미확인 |
+| 응답 정확성, 성능 측정 | 미측정 |
+
+입력 오류 6건은 모델 로딩 단계에 진입하기 전에 실패했다. 실제 GPU 기능 검증은 위 실행 명령을 일반 SSH 터미널에서 수행한 후 결과 JSON의 장치, dtype, SDPA, 토큰 상한 및 종료 조건을 확인해야 한다. 질문 길이와 시스템 가용 RAM에 따라 OOM이 발생할 수 있으며 시스템에서 프로세스를 강제 종료하면 JSON 기록이 누락될 수 있다.
+
 ## 후속 실험 계획
 
 예상 파이프라인은 이미지 전처리 → Vision Encoder → LLM 입력 결합 → Prefill → Decode다. 기준선에는 모델·Runtime 버전, 이미지 크기와 해상도 처리 방식, 질문·출력 토큰 수, Warm-up과 반복 횟수를 기록할 계획이다. TTFT는 요청 시작부터 첫 출력 토큰까지로 정의하고, 지속 생성 속도는 Decode 구간을 기준으로 측정한다. Jetson의 공유 RAM과 GPU 사용률은 실행 시간과 대응되도록 수집할 계획이다.
