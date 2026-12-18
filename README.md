@@ -22,7 +22,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
-| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | Planned | [VLM 최적화 계획](docs/labs/lab-06-vlm-optimization/README.md) |
+| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F 측정·분석 완료) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
 
@@ -112,4 +112,6 @@ mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼
 
 [Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 VLM 선정, 최초 GPU 추론 및 이미지 질의응답 CLI의 실제 기능 검증을 완료했다. 두 이미지에 대한 세 실행에서 전체 모델의 CUDA 배치, BF16·Vision/Text SDPA, 이미지 토큰 최대 256개·신규 생성 토큰 최대 64개 제한 및 결과 JSON 저장을 확인했다. 세 실행 모두 PASS였으며 응답의 지시 준수와 사실성은 별도로 평가했다. Lab 05-D에서는 고정 모델 설정과 설치된 Transformers 구현의 정적 분석으로 Vision Encoder 24개 레이어, Text Decoder 28개 레이어, 2×2 공간 병합 및 DeepStack 연결 구조를 확인하고 기존 이미지 토큰 실측값과 대조했다. Lab 05-E의 기준 성능 측정을 완료했다. 정량적인 답변 정확도 평가는 미수행 상태다.
 
-Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 비중 약 93.6%와 전처리·GPU 전송의 작은 비중을 확인했다. 후속 진단에서 이미지 처리, Prefill, Decode의 구간별 시간과 CUDA 메모리 비교 목표를 달성해 전체 Lab 05를 완료했다. Vision 내부 세부 연산 비용, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)은 Planned 상태이며 후속 Decode 비용 및 공유 RAM 여유를 우선 검토하고 정밀도, KV Cache 및 실행 경로 최적화의 적용 가능성과 효과를 실험으로 확인할 계획이다.
+Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 비중 약 93.6%와 전처리·GPU 전송의 작은 비중을 확인했다. 후속 진단에서 이미지 처리, Prefill, Decode의 구간별 시간과 CUDA 메모리 비교 목표를 달성해 전체 Lab 05를 완료했다. Vision 내부 세부 연산 비용, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다.
+
+[Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)의 06-F에서는 BF16과 전체 `down_proj` INT4(28개) 구성별 Warm-up 1회 및 측정 3회를 완료했다. 모든 요청은 EOS 없이 64토큰 상한에 도달했다. INT4 교체 직후 CUDA Allocated는 4059.46 → 3565.96 MiB로 **493.50 MiB(약 12.16%) 감소**했다. 평균 요청 시간은 7.186 → 7.289초, TTFT는 0.461 → 0.605초, Decode 시간은 6.724 → 6.682초, Decode 처리량은 9.369 → 9.429 tokens/s였다. 요청 지연 개선은 관찰되지 않았으며 약 0.63%의 Decode 처리량 차이로 가속을 확정할 수 없다. 답변 품질 보존과 내부 병목 원인은 미검증이다. 06-F 측정·분석을 완료했고 다른 최적화 및 품질 비교 목표가 남아 Lab 06 전체는 진행 중이다.
