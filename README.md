@@ -21,7 +21,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 02 | Native CUDA Programming | CUDA Kernel, GPU Memory, Vector Addition | Completed | [네이티브 CUDA](docs/cuda_basics.md) |
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
-| 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | In Progress (05-A~E 완료, 05-F 진행 중) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
+| 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
 | 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | Planned | [VLM 최적화 계획](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
@@ -67,6 +67,22 @@ Qwen3-VL-2B-Instruct를 전체 `cuda:0`에 BF16·Vision/Text SDPA로 배치하�
 
 세 측정 모두 생성 토큰 및 Streamer 관측 토큰 수는 64개였으며 EOS 미도달로 `max_new_tokens` 종료했다. Warm-up 이후 CUDA Allocator 사용량의 누적 증가는 관측되지 않았다. 시스템 Swap 사용량은 증가했으며 실제 Swap I/O의 지연 시간 영향은 미확인이다. 실행 PASS와 답변 사실성은 별도로 평가한다. 측정 경계, 개별값, 요약 통계, 재현 명령 및 원본 결과는 [Lab 05-E](docs/labs/lab-05-vlm-deployment/README.md#lab-05-e-기준-성능-측정)에 기록했다.
 
+### VLM 단계별 진단 (Lab 05-F)
+
+05-E와 동일한 모델·입력·추론 조건에서 Warm-up 1회와 별도 진단 1회를 수행했다. 아래 시간은 모듈 hook, CUDA 동기화 및 경계별 peak 초기화를 포함한 진단값이다.
+
+| 단계 | 호출 횟수 | 시간 합계 (s) | Allocated peak (MiB) |
+| --- | ---: | ---: | ---: |
+| Vision | 1 | 0.292012 | 4110.77 |
+| 첫 Text Decoder | 1 | 0.200015 | 4122.26 |
+| 첫 전체 모델 | 1 | 0.515987 | 4122.26 |
+| 후속 Text Decoder | 63 | 5.986066 | 4108.57 |
+| 후속 전체 모델 | 63 | 6.877373 | 4108.57 |
+
+첫 전체 모델은 Vision과 첫 Text Decoder를, 후속 전체 모델은 후속 Text Decoder를 포함하므로 시간과 peak를 중복 합산하지 않는다. 후속 Decode 관측 시간은 7.150420초로 전체 생성 시간 7.681234초의 약 93.09%였다. 진단의 Allocated peak 4122.26 MiB는 첫 Text Decoder 중 기록됐으며 당시 전체 CUDA Allocator 사용량을 반영한다. 최대 Reserved는 4166 MiB, 최소 MemAvailable 표본은 568.52 MiB였다.
+
+호출 횟수·순서 및 전체 peak 집계 검증은 PASS였고, Warm-up과 진단 모두 05-E의 모든 요청과 생성 토큰 ID 64개가 완전히 일치했다. 자원 수집 오류 기록은 없으며 정상 정리 경로와 부합한다. 실제 hook 잔존 개수와 자식 프로세스의 종료 코드는 미기록이다. 내부 하드웨어 병목 원인과 두 실행의 시간 차이 중 계측 오버헤드에 해당하는 양은 미확인이다. 기존 05-E 기준 성능을 유지하며 상세 결과는 [Lab 05-F](docs/labs/lab-05-vlm-deployment/README.md#lab-05-f-병목-분석)에 기록했다.
+
 ## TF32 연산 및 정확도 검증
 
 별도 GPU 단일 Forward의 Nsight Compute 커널 추적에서 IEEE 정책의 TF32 연산 수는 0, TF32 허용 정책은 5,495,586,816이었다. TF32 연산 수가 양수인 커널 실행은 76/434회(17.51%)였다. 이 비율은 커널 실행 개수 기준이다. 실행 시간과 전체 연산량 중 TF32의 비율을 뜻하지 않는다. 프로파일링 시간은 성능 비교에서 제외했다. [커널 추적 상세](docs/yolo_benchmark.md#tf32-커널-추적)
@@ -96,4 +112,4 @@ mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼
 
 [Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 VLM 선정, 최초 GPU 추론 및 이미지 질의응답 CLI의 실제 기능 검증을 완료했다. 두 이미지에 대한 세 실행에서 전체 모델의 CUDA 배치, BF16·Vision/Text SDPA, 이미지 토큰 최대 256개·신규 생성 토큰 최대 64개 제한 및 결과 JSON 저장을 확인했다. 세 실행 모두 PASS였으며 응답의 지시 준수와 사실성은 별도로 평가했다. Lab 05-D에서는 고정 모델 설정과 설치된 Transformers 구현의 정적 분석으로 Vision Encoder 24개 레이어, Text Decoder 28개 레이어, 2×2 공간 병합 및 DeepStack 연결 구조를 확인하고 기존 이미지 토큰 실측값과 대조했다. Lab 05-E의 기준 성능 측정을 완료했다. 정량적인 답변 정확도 평가는 미수행 상태다.
 
-Lab 05-F의 1차 분석에서 Decode 구간은 평균 요청 시간의 약 93.6%를 차지했다. 전처리와 GPU 전송의 비중은 작았으며 Vision/Prefill의 개별 시간과 단계별 메모리, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다. 구간별 시간·메모리 비교 목표가 부분적으로 충족되어 Lab 05-F와 전체 Lab 05는 진행 중으로 유지한다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)에서는 Decode 비용 및 공유 RAM 여유를 우선 검토하고 정밀도, KV Cache 및 실행 경로 최적화의 적용 가능성과 효과를 실험으로 확인할 계획이다.
+Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 비중 약 93.6%와 전처리·GPU 전송의 작은 비중을 확인했다. 후속 진단에서 이미지 처리, Prefill, Decode의 구간별 시간과 CUDA 메모리 비교 목표를 달성해 전체 Lab 05를 완료했다. Vision 내부 세부 연산 비용, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다. [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)은 Planned 상태이며 후속 Decode 비용 및 공유 RAM 여유를 우선 검토하고 정밀도, KV Cache 및 실행 경로 최적화의 적용 가능성과 효과를 실험으로 확인할 계획이다.
