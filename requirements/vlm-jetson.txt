@@ -1,0 +1,33 @@
+# Lab 05-A: 조사한 주요 패키지의 버전 제약. 실제 설치 및 실행은 미검증이다.
+# 전체 전이 의존성의 버전·해시를 고정한 Lockfile은 아니며,
+# 설치 시 나머지 전이 의존성을 해결하고 실제 설치 버전을 별도로 기록한다.
+# 아래 세 패키지는 setup_vlm_env.sh에서 해시를 확인한 로컬 휠로 지정한다.
+torch==2.8.0
+torchvision==0.23.0
+numpy==1.26.4
+
+# Qwen3-VL 및 이미지 처리에 필요한 주요 의존성 (Python 3.10 / aarch64).
+# 일반 PyPI의 바이너리 휠만 허용한다.
+transformers==4.57.6
+accelerate==1.11.0
+huggingface-hub==0.36.0
+tokenizers==0.22.2
+safetensors==0.7.0
+Pillow==11.3.0
+hf-xet==1.2.0
+regex==2025.11.3
+packaging==25.0
+PyYAML==6.0.3
+requests==2.32.5
+tqdm==4.67.1
+MarkupSafe==3.0.3
+
+# 기존 YOLO 환경에서 확인한 공통 의존성 버전.
+filelock==4.1.0
+fsspec==2026.9.0
+Jinja2==3.1.6
+networkx==3.4.2
+sympy==1.14.0
+mpmath==1.3.0
+typing-extensions==4.16.0
+psutil==7.2.2

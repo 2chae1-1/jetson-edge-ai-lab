@@ -12,6 +12,7 @@ service-account*.json
 
 # Python environments, caches, and build output
 .venv/
+.venv-vlm/
 venv/
 __pycache__/
 *.py[cod]
