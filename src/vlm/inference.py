@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from time import perf_counter_ns
 
 from common import (
     MODEL_DIR, MODEL_ID, MODEL_REVISION, PROJECT_ROOT,
@@ -18,11 +19,13 @@ MAX_IMAGE_TOKENS = 256
 MAX_NEW_TOKENS = 64
 
 
-def run_inference(image_path: Path, prompt: str, *, result_dir: Path, purpose: str) -> None:
-    configure_environment(offline=True)
-    project_path(result_dir).mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix="run-", dir=result_dir))
-    result = {
+def mark_time(timestamps, name):
+    if timestamps is not None:
+        timestamps[name] = perf_counter_ns()
+
+
+def new_result(image_path: Path, prompt: str, purpose: str) -> dict:
+    return {
         "purpose": purpose,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "command": sys.orig_argv,
@@ -42,148 +45,202 @@ def run_inference(image_path: Path, prompt: str, *, result_dir: Path, purpose: s
         "stage": "사전 확인",
         "status": "FAIL",
     }
-    peak_tracking = False
+
+
+def read_image(image_path, prompt, result):
+    if not prompt.strip():
+        raise ValueError("질문은 비어 있을 수 없습니다.")
+    image_path = project_path(image_path.resolve())
+    result["image_path"] = str(image_path.relative_to(PROJECT_ROOT))
+    if not image_path.is_file():
+        raise ValueError(f"입력 이미지 파일이 없습니다: {image_path}")
+
+    from PIL import Image
+
     try:
-        if not prompt.strip():
-            raise ValueError("질문은 비어 있을 수 없습니다.")
-        image_path = project_path(image_path.resolve())
-        result["image_path"] = str(image_path.relative_to(PROJECT_ROOT))
-        if not image_path.is_file():
-            raise ValueError(f"입력 이미지 파일이 없습니다: {image_path}")
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise ValueError(f"입력 이미지를 읽을 수 없습니다: {image_path} ({error})") from error
+    result["image_size_wh"] = list(image.size)
+    result["image_sha256"] = sha256_file(image_path)
 
-        from PIL import Image
+    return image
 
-        try:
-            with Image.open(image_path) as source:
-                image = source.convert("RGB")
-        except (OSError, ValueError, Image.DecompressionBombError) as error:
-            raise ValueError(f"입력 이미지를 읽을 수 없습니다: {image_path} ({error})") from error
-        result["image_size_wh"] = list(image.size)
-        result["image_sha256"] = sha256_file(image_path)
 
-        verify_model_files()
-        import torch
-        from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+def initialize_runtime(result):
+    verify_model_files()
+    import torch
 
-        result["versions"] = {
-            name: metadata.version(name)
-            for name in ("torch", "torchvision", "transformers", "accelerate",
-                         "huggingface-hub", "safetensors", "tokenizers", "Pillow")
-        }
-        result["cuda_build"] = torch.version.cuda
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA 지원이 필요합니다.")
-        device = torch.device(DEVICE)
-        torch.cuda.set_device(device)
-        result["native_bf16"] = torch.cuda.is_bf16_supported(including_emulation=False)
-        if not result["native_bf16"]:
-            raise RuntimeError("네이티브 BF16 지원이 필요합니다.")
-        result["gpu"] = torch.cuda.get_device_name(device)
+    result["versions"] = {
+        name: metadata.version(name)
+        for name in ("torch", "torchvision", "transformers", "accelerate",
+                     "huggingface-hub", "safetensors", "tokenizers", "Pillow")
+    }
+    result["cuda_build"] = torch.version.cuda
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA 지원이 필요합니다.")
+    device = torch.device(DEVICE)
+    torch.cuda.set_device(device)
+    result["native_bf16"] = torch.cuda.is_bf16_supported(including_emulation=False)
+    if not result["native_bf16"]:
+        raise RuntimeError("네이티브 BF16 지원이 필요합니다.")
+    result["gpu"] = torch.cuda.get_device_name(device)
+    torch.cuda.synchronize(device)
+    return torch, device
+
+
+def load_model_and_processor(torch, device, result, timestamps=None):
+    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+
+    result["stage"] = "모델 로딩"
+    print("[1/3] 모델 및 프로세서 로딩", flush=True)
+    if timestamps is not None:
         torch.cuda.synchronize(device)
-        torch.cuda.reset_peak_memory_stats(device)
-        peak_tracking = True
+    mark_time(timestamps, "load_start")
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        MODEL_DIR, local_files_only=True, use_safetensors=True, trust_remote_code=False,
+        dtype=torch.bfloat16, attn_implementation="sdpa",
+        device_map={"": DEVICE}, low_cpu_mem_usage=True, offload_buffers=False,
+    ).eval()
+    torch.cuda.synchronize(device)
+    mark_time(timestamps, "model_loaded")
+    result["parameter_devices"] = sorted({str(p.device) for p in model.parameters()})
+    result["parameter_dtypes"] = sorted({str(p.dtype) for p in model.parameters()})
+    result["buffer_devices"] = sorted({str(b.device) for b in model.buffers()})
+    result["device_map"] = {name: str(target) for name, target in model.hf_device_map.items()}
+    result["attention"] = {
+        "text": model.config.text_config._attn_implementation,
+        "vision": model.config.vision_config._attn_implementation,
+    }
+    print(f"파라미터 장치={result['parameter_devices']}, dtype={result['parameter_dtypes']}", flush=True)
+    if (result["parameter_devices"] != [DEVICE]
+            or result["parameter_dtypes"] != ["torch.bfloat16"]
+            or set(result["buffer_devices"]) - {DEVICE}
+            or set(result["device_map"].values()) != {DEVICE}
+            or set(result["attention"].values()) != {"sdpa"}):
+        raise RuntimeError("모델의 장치, dtype 또는 attention 구현이 요청 조건과 다릅니다.")
+    mark_time(timestamps, "processor_start")
+    processor = AutoProcessor.from_pretrained(
+        MODEL_DIR, local_files_only=True, trust_remote_code=False,
+    )
 
-        result["stage"] = "모델 로딩"
-        print("[1/3] 모델 및 프로세서 로딩", flush=True)
-        model = Qwen3VLForConditionalGeneration.from_pretrained(
-            MODEL_DIR, local_files_only=True, use_safetensors=True, trust_remote_code=False,
-            dtype=torch.bfloat16, attn_implementation="sdpa",
-            device_map={"": DEVICE}, low_cpu_mem_usage=True, offload_buffers=False,
-        ).eval()
+    if timestamps is not None:
         torch.cuda.synchronize(device)
-        result["parameter_devices"] = sorted({str(p.device) for p in model.parameters()})
-        result["parameter_dtypes"] = sorted({str(p.dtype) for p in model.parameters()})
-        result["buffer_devices"] = sorted({str(b.device) for b in model.buffers()})
-        result["device_map"] = {name: str(target) for name, target in model.hf_device_map.items()}
-        result["attention"] = {
-            "text": model.config.text_config._attn_implementation,
-            "vision": model.config.vision_config._attn_implementation,
-        }
-        print(f"파라미터 장치={result['parameter_devices']}, dtype={result['parameter_dtypes']}", flush=True)
-        if (result["parameter_devices"] != [DEVICE]
-                or result["parameter_dtypes"] != ["torch.bfloat16"]
-                or set(result["buffer_devices"]) - {DEVICE}
-                or set(result["device_map"].values()) != {DEVICE}
-                or set(result["attention"].values()) != {"sdpa"}):
-            raise RuntimeError("모델의 장치, dtype 또는 attention 구현이 요청 조건과 다릅니다.")
-        processor = AutoProcessor.from_pretrained(
-            MODEL_DIR, local_files_only=True, trust_remote_code=False,
-        )
+        mark_time(timestamps, "load_end")
+    return model, processor
 
-        result["stage"] = "전처리"
+
+def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=None):
+    result["stage"] = "전처리"
+    if timestamps is None:
         print("[2/3] 단일 이미지 및 질문 전처리", flush=True)
-        patch_size = processor.image_processor.patch_size
-        merge_size = processor.image_processor.merge_size
-        pixels_per_token = (patch_size * merge_size) ** 2
-        min_pixels = 64 * pixels_per_token
-        max_pixels = MAX_IMAGE_TOKENS * pixels_per_token
-        messages = [{"role": "user", "content": [
-            {"type": "image"}, {"type": "text", "text": prompt},
-        ]}]
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = processor(
-            text=[text], images=[image], return_tensors="pt",
-            images_kwargs={"min_pixels": min_pixels, "max_pixels": max_pixels},
-        )
-        grid = inputs["image_grid_thw"]
-        image_tokens = int((inputs["input_ids"] == processor.image_token_id).sum().item())
-        result.update({
-            "image_grid_thw": grid.tolist(), "image_tokens": image_tokens,
-            "patch_size": patch_size, "merge_size": merge_size,
-            "pixels_per_token": pixels_per_token,
-            "min_pixels": min_pixels, "max_pixels": max_pixels,
-            "prompt_tokens": inputs["input_ids"].shape[1],
-        })
-        if (inputs["input_ids"].shape[0] != 1 or grid.shape != (1, 3)
-                or image_tokens != int(grid[0].prod().item()) // merge_size**2
-                or not 0 < image_tokens <= MAX_IMAGE_TOKENS):
-            raise RuntimeError(f"이미지 수 또는 토큰 제한 검증 실패: {image_tokens}")
-        inputs = inputs.to(device=device, dtype=torch.bfloat16)
-        result["input_tensors"] = {
-            name: {"device": str(value.device), "dtype": str(value.dtype), "shape": list(value.shape)}
-            for name, value in inputs.items()
-        }
-        if (any(value.device != device for value in inputs.values())
-                or inputs["pixel_values"].dtype != torch.bfloat16):
-            raise RuntimeError("CUDA 입력 Tensor 배치 검증 실패")
-        torch.cuda.synchronize(device)
+    mark_time(timestamps, "request_start")
+    patch_size = processor.image_processor.patch_size
+    merge_size = processor.image_processor.merge_size
+    pixels_per_token = (patch_size * merge_size) ** 2
+    min_pixels = 64 * pixels_per_token
+    max_pixels = MAX_IMAGE_TOKENS * pixels_per_token
+    messages = [{"role": "user", "content": [
+        {"type": "image"}, {"type": "text", "text": prompt},
+    ]}]
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = processor(
+        text=[text], images=[image], return_tensors="pt",
+        images_kwargs={"min_pixels": min_pixels, "max_pixels": max_pixels},
+    )
+    grid = inputs["image_grid_thw"]
+    image_tokens = int((inputs["input_ids"] == processor.image_token_id).sum().item())
+    result.update({
+        "image_grid_thw": grid.tolist(), "image_tokens": image_tokens,
+        "patch_size": patch_size, "merge_size": merge_size,
+        "pixels_per_token": pixels_per_token,
+        "min_pixels": min_pixels, "max_pixels": max_pixels,
+        "prompt_tokens": inputs["input_ids"].shape[1],
+    })
+    if (inputs["input_ids"].shape[0] != 1 or grid.shape != (1, 3)
+            or image_tokens != int(grid[0].prod().item()) // merge_size**2
+            or not 0 < image_tokens <= MAX_IMAGE_TOKENS):
+        raise RuntimeError(f"이미지 수 또는 토큰 제한 검증 실패: {image_tokens}")
+    mark_time(timestamps, "preprocess_end")
+    inputs = inputs.to(device=device, dtype=torch.bfloat16)
+    result["input_tensors"] = {
+        name: {"device": str(value.device), "dtype": str(value.dtype), "shape": list(value.shape)}
+        for name, value in inputs.items()
+    }
+    if (any(value.device != device for value in inputs.values())
+            or inputs["pixel_values"].dtype != torch.bfloat16):
+        raise RuntimeError("CUDA 입력 Tensor 배치 검증 실패")
+    torch.cuda.synchronize(device)
+    mark_time(timestamps, "transfer_end")
+    if timestamps is None:
         print(f"이미지 토큰={image_tokens}, 전체 입력 토큰={result['prompt_tokens']}", flush=True)
 
-        result["stage"] = "생성"
+    return inputs
+
+
+def generate_response(torch, device, model, processor, inputs, result, timestamps=None, streamer=None):
+    result["stage"] = "생성"
+    if timestamps is None:
         print("[3/3] Greedy decoding", flush=True)
-        eos_token_ids = model.generation_config.eos_token_id
-        if isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        result["eos_token_ids"] = eos_token_ids
-        with torch.inference_mode():
-            generated = model.generate(
-                **inputs, max_new_tokens=MAX_NEW_TOKENS,
-                eos_token_id=eos_token_ids,
-                do_sample=False, num_beams=1, use_cache=True,
-                temperature=1.0, top_p=1.0, top_k=50,
-                return_dict_in_generate=False,
-            )
-        torch.cuda.synchronize(device)
-        new_tokens = generated[:, inputs["input_ids"].shape[1]:]
-        result["generated_tokens"] = new_tokens.shape[1]
-        result["output_device"] = str(generated.device)
-        token_ids = new_tokens[0].tolist()
-        result["generated_token_ids"] = token_ids
-        result["last_token_id"] = token_ids[-1] if token_ids else None
-        eos_reached = result["last_token_id"] in (eos_token_ids or [])
-        token_limit_reached = len(token_ids) == MAX_NEW_TOKENS
-        result["eos_reached"] = eos_reached
-        result["token_limit_reached"] = token_limit_reached
-        result["finish_reason"] = {
-            (True, False): "eos",
-            (False, True): "max_new_tokens",
-            (True, True): "eos_at_token_limit",
-            (False, False): "unknown",
-        }[eos_reached, token_limit_reached]
-        result["response"] = processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
-        if (generated.device != device or not 0 < result["generated_tokens"] <= MAX_NEW_TOKENS
-                or not result["response"]):
-            raise RuntimeError("생성 장치, 토큰 수 또는 응답 검증 실패")
+    eos_token_ids = model.generation_config.eos_token_id
+    if isinstance(eos_token_ids, int):
+        eos_token_ids = [eos_token_ids]
+    result["eos_token_ids"] = eos_token_ids
+    generation_options = {"streamer": streamer} if streamer is not None else {}
+    with torch.inference_mode():
+        mark_time(timestamps, "generate_start")
+        generated = model.generate(
+            **inputs, max_new_tokens=MAX_NEW_TOKENS,
+            eos_token_id=eos_token_ids,
+            do_sample=False, num_beams=1, use_cache=True,
+            temperature=1.0, top_p=1.0, top_k=50,
+            return_dict_in_generate=False, **generation_options,
+        )
+        mark_time(timestamps, "generate_return")
+    torch.cuda.synchronize(device)
+    mark_time(timestamps, "generate_end")
+    new_tokens = generated[:, inputs["input_ids"].shape[1]:]
+    result["generated_tokens"] = new_tokens.shape[1]
+    result["output_device"] = str(generated.device)
+    token_ids = new_tokens[0].tolist()
+    result["generated_token_ids"] = token_ids
+    result["last_token_id"] = token_ids[-1] if token_ids else None
+    eos_reached = result["last_token_id"] in (eos_token_ids or [])
+    token_limit_reached = len(token_ids) == MAX_NEW_TOKENS
+    result["eos_reached"] = eos_reached
+    result["token_limit_reached"] = token_limit_reached
+    result["finish_reason"] = {
+        (True, False): "eos",
+        (False, True): "max_new_tokens",
+        (True, True): "eos_at_token_limit",
+        (False, False): "unknown",
+    }[eos_reached, token_limit_reached]
+    result["response"] = processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
+    if (generated.device != device or not 0 < result["generated_tokens"] <= MAX_NEW_TOKENS
+            or not result["response"]):
+        raise RuntimeError("생성 장치, 토큰 수 또는 응답 검증 실패")
+    mark_time(timestamps, "response_end")
+
+
+def run_request(torch, device, model, processor, image, prompt, result, timestamps=None, streamer=None):
+    inputs = prepare_inputs(torch, device, processor, image, prompt, result, timestamps)
+    generate_response(torch, device, model, processor, inputs, result, timestamps, streamer)
+
+
+def run_inference(image_path: Path, prompt: str, *, result_dir: Path, purpose: str) -> None:
+    configure_environment(offline=True)
+    project_path(result_dir).mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="run-", dir=result_dir))
+    result = new_result(image_path, prompt, purpose)
+    peak_tracking = False
+    try:
+        image = read_image(image_path, prompt, result)
+        torch, device = initialize_runtime(result)
+        torch.cuda.reset_peak_memory_stats(device)
+        peak_tracking = True
+        model, processor = load_model_and_processor(torch, device, result)
+        run_request(torch, device, model, processor, image, prompt, result)
         result["status"] = "PASS"
         print(f"생성 토큰={result['generated_tokens']}, 종료 조건={result['finish_reason']}\n"
               f"응답={result['response']}", flush=True)

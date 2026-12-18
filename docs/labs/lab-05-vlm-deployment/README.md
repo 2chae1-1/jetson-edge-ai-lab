@@ -372,8 +372,93 @@ BF16·배치 크기 1에서 캐시된 토큰당 순수 K/V 텐서 데이터 크�
 
 실제 중간 Tensor, 실행 중 캐시 클래스, Vision Encoder 호출 횟수, SDPA 내부 GPU 커널, 단계별 시간·메모리 및 병목은 미측정이다. 기존 CUDA 최대 Allocated/Reserved는 모델 로딩부터 생성 종료까지의 최대값으로, 단계별 메모리 분석에는 추가 측정이 필요하다. 이미지 해상도나 입력·생성 길이가 증가하면 활성값 및 KV Cache에 필요한 메모리가 증가할 수 있으며 Jetson의 8GB 공유 RAM에서 OOM 가능성이 있다. 실제 실행 가능한 문맥 길이와 병목은 후속 Lab 05-E~F에서 검증한다.
 
+## Lab 05-E. 기준 성능 측정
+
+**상태 · 미완료 (벤치마크 구현, 실제 GPU 측정 미실행)**
+
+### 실험 목적 및 실행 조건
+
+Lab 05-D에서 분석한 추론 경로의 요청 지연 시간, TTFT(Time to First Token), Decode Tokens/sec와 공유 RAM 및 GPU 활동을 기록한다. 기존 [공통 추론 코드](../../../src/vlm/inference.py)의 모델 로딩, 입력 전처리, 생성 및 검증을 분리하여 [벤치마크](../../../src/vlm/benchmark.py)에서 재사용한다. 기존 CLI와 기능 검증 스크립트의 단일 요청 호출 방식은 유지한다.
+
+- Jetson Orin Nano Super 8GB, 기존 `.venv-vlm` 환경, PyTorch 2.8.0 및 Transformers 4.57.6을 사용한다.
+- Qwen/Qwen3-VL-2B-Instruct의 고정 리비전 `89644892e4d85e24eaac8bacfd4f463576704203`을 오프라인으로 로딩한다.
+- 전체 `cuda:0`, BF16, Vision/Text SDPA, 배치 1, 이미지 최대 256토큰, 신규 생성 최대 64토큰, Greedy decoding 및 KV Cache 사용 조건을 유지한다. CPU/Disk offload는 허용하지 않는다.
+- `.cache/samples/bus.jpg`와 기존 [smoke_test.py](../../../src/vlm/smoke_test.py)의 고정 질문(이 이미지에 어떤 내용이 보이는지 한국어로 간단히 설명해 주세요.)을 사용한다.
+- 모델 및 프로세서를 한 번 로딩하고 동일 프로세스에서 Warm-up 1회, 측정 3회를 순차 실행한다. 다른 GPU 작업과 동시에 실행하지 않는다.
+- 각 요청은 새로운 전처리 Tensor와 `generate()` 내부 KV Cache를 사용한다. 요청 함수가 반환되면 입력·출력 Tensor에 대한 지역 참조가 해제되고 CPU 자료만 결과에 남는다. 요청 간 KV Cache를 전달하지 않으며 `empty_cache()`를 호출하지 않는다.
+
+일반 SSH 터미널에서 프로젝트 루트를 기준으로 실행한다. 추가 의존성은 없다.
+
+```bash
+./.venv-vlm/bin/python -B src/vlm/benchmark.py --warmup 1 --runs 3
+```
+
+### 시간 측정 방법
+
+모든 경과 시간 및 구간 식별에 `time.perf_counter_ns()`를 사용한다. UTC와 monotonic 시각의 기준점을 결과에 저장한다. CUDA 작업의 비동기 실행을 고려하여 모델 로딩, 요청 시작 전, 입력 전송 완료 및 생성 반환 후에 `torch.cuda.synchronize()`로 완료를 확인한다.
+
+| 지표 | 시작 | 종료 |
+| --- | --- | --- |
+| 모델 로딩 | 모델 `from_pretrained()` 직전 | `eval()` 및 CUDA 동기화 완료 |
+| 프로세서 로딩 | 프로세서 `from_pretrained()` 직전 | 반환 및 CUDA 동기화 완료 |
+| 전체 로딩 | 모델 로딩 시작 | 프로세서 로딩 완료 (중간 모델 검증 포함) |
+| `preprocess_s` | 사전 로딩된 RGB 이미지와 질문의 Processor 처리 시작 | Chat Template, Processor 및 토큰 제한 검사 완료 |
+| `gpu_transfer_s` | 전처리 완료 | 입력 GPU 전송·장치 검사·CUDA 동기화 완료 |
+| `request_s` | 전처리 시작 | 응답 문자열 변환 및 검증 완료 |
+| `ttft_s` | 전처리 시작 | 첫 신규 생성 토큰 ID의 CPU 관측 |
+| `generate_s` | `generate()` 호출 직전 | 반환 및 CUDA 동기화 완료 |
+| `decode_s` | 첫 신규 토큰 ID 관측 | 마지막 신규 토큰 ID 관측 |
+| `response_processing_s` | 생성 후 CUDA 동기화 완료 | 토큰 ID 수집·종료 판정·문자열 변환 및 검증 완료 |
+| `after_generate_return_s` | `generate()` 반환 직후 | 응답 처리 완료 (반환 후 CUDA 동기화 포함) |
+
+라이브러리 import, CUDA 초기화 및 파일 확인은 모델 로딩 시간에서 제외한다. 이미지 파일 읽기·RGB 변환·SHA-256 검사, 결과 파일 저장과 콘솔 출력은 요청 시간에서 제외한다.
+
+TTFT는 이미지·텍스트 전처리, 입력 GPU 전송, 생성 준비, Vision Encoder·Patch Merger·DeepStack, 멀티모달 임베딩 결합, LLM Prefill·KV Cache 구성, Greedy 토큰 선택 및 첫 토큰의 CPU 전달을 포함한다. 최종 응답 문자열이 준비되는 시점은 요청 종료 시점이며 첫 토큰 ID 관측 시점과 다를 수 있다.
+
+설치된 Transformers 4.57.6의 `generation/utils.py`에서 `generate()`가 초기 프롬프트를 `streamer.put(input_ids.cpu())`로 전달하고, `_sample()`이 Greedy 토큰 선택 및 시퀀스 추가 후 `streamer.put(next_tokens.cpu())`를 호출하는 순서를 확인했다. Streamer는 초기 프롬프트 호출을 건너뛰고 신규 토큰의 첫·마지막 시각 및 개수만 기록한다. 기존 EOS 및 토큰 상한 종료 처리와 `generate()` 반환 경로를 사용하며 Streamer 관측 수를 반환된 신규 토큰 수와 대조한다.
+
+Decode Tokens/sec는 `(N - 1) / decode_s`로 계산한다. `N`은 EOS가 생성되었을 경우 EOS를 포함하는 전체 신규 토큰 수다. 첫 토큰 이후 생성된 토큰이 없는 `N <= 1`의 경우 Decode 시간과 Tokens/sec는 JSON `null`이다. 생성 토큰이 없으면 TTFT도 `null`이며 기존 응답 검증에 따라 실패한다. 누락되거나 0 이하인 시간 차이는 `null`로 기록하며 유효한 다중 토큰 Decode 시간이 없으면 실패한다.
+
+모든 시간 지표는 자원 수집을 요청하고 생성 중 Streamer를 사용한 계측 환경에서 얻는 값이다. 신규 토큰마다 발생하는 CPU 복사·동기화 대기와 Python 콜백, 자원 수집 스레드 및 로그 기록의 오버헤드가 포함될 수 있다. 미계측 성능과의 차이는 미확인이다.
+
+### 메모리 및 GPU 활동 기록
+
+모델 로딩과 각 요청 직전 CUDA Allocator 피크 통계를 초기화하고 구간 전후의 현재 Allocated/Reserved, 최대 Allocated/Reserved를 byte 단위로 기록한다. 요청 종료 후 현재값은 지역 Tensor 참조가 해제된 이후이며 최대값은 해당 구간 내 Allocator가 추적한 피크다.
+
+별도 스레드에서 약 200ms 간격으로 `/proc/self/status`의 VmRSS·VmHWM과 `/proc/meminfo`의 MemAvailable·SwapTotal·SwapFree를 읽는다. Swap 사용량은 SwapTotal에서 SwapFree를 뺀 값이다. 전체 표본에는 UTC 및 monotonic 시각이 기록되고 각 구간에 표본 수, 실제 수신 간격, RSS·Swap 최대 관측값 및 MemAvailable 최소 관측값을 집계한다. VmHWM은 프로세스 생존 기간의 RSS High-water Mark다. 주기적 표본의 극값 사이에 관측하지 못한 순간 피크가 있을 수 있다. Jetson의 CPU/GPU 공유 RAM 특성상 CUDA Allocated/Reserved, RSS, 시스템 RAM 사용량은 단순 합산하지 않는다.
+
+기존 `tegrastats --interval 200`을 일반 사용자 권한의 자식 프로세스로 시작하고 별도 스레드로 stdout을 지속 수집한다. 로그 각 행에 UTC와 monotonic 수신 시각을 부여한다. 모델 로딩 및 각 요청의 시작·종료 시각에 따라 `GR3D_FREQ` 표본을 선택하여 정상 파싱된 표본 수, 평균·최대 관측값 및 파싱 실패 수를 기록한다. 실행 불가, 비정상 종료 또는 유효 표본 부재는 오류 기록 및 `null`로 표현한다. 표본 수신 시각과 GPU의 실제 표본 시각 사이에 지연이 있을 수 있다. 종료·예외·인터럽트 시 직접 시작한 자식 프로세스와 수집 스레드를 정리한다.
+
+### 결과 저장 및 집계
+
+`results/vlm/benchmark/run-*/`에 실행별 신규 디렉터리를 생성한다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `result.json` | 실행 조건·버전·장치 검증, 로딩 시간, 요청별 시간·메모리·토큰 ID·종료 사유·응답·오류 및 요약 |
+| `resource_samples.csv` | 시각별 RSS·VmHWM·MemAvailable·시스템 Swap 표본 |
+| `tegrastats.log` | 수신 시각을 추가한 전체 tegrastats 로그 |
+
+요약 통계의 평균·최소·최대는 성공한 측정 요청만 집계하며 Warm-up과 실패 요청은 제외한다. 유효 실행 수와 지표별 유효 값 개수를 기록한다. 실행 중 예외가 발생하면 오류를 기록한 후 후속 요청을 중단한다. 입력 및 생성 길이가 달라지면 Prefill 시간, Decode 시간 및 KV Cache 요구량에 영향을 줄 수 있으므로 실제 토큰 수와 종료 사유를 확인하여 해석한다.
+
+### 검증 결과 및 한계
+
+| 사전 검증 항목 | 결과 |
+| --- | --- |
+| Python 3.10 메모리 내 구문 검사 (VLM Python 파일 5개) | PASS |
+| 벤치마크, 기존 CLI 및 smoke_test의 `--help` | PASS |
+| 잘못된 반복 횟수 및 미정의 옵션의 조기 실패 | PASS (종료 코드 2) |
+| 합성 입력의 프롬프트 제외, 토큰 시각·수 집계 및 반환 토큰 수 불일치 검사 | PASS |
+| 합성 시간 계산, 0/1토큰 및 유효하지 않은 Decode 시간의 `null` 처리 | PASS |
+| GPU 로그 파싱, 표본 부재·구간 필터·자원 통계 및 실패/Warm-up 제외 집계 | PASS |
+| 결과 디렉터리 Git 제외 및 변경·신규 파일 공백 검사 | PASS |
+
+검사는 `.venv-vlm/bin/python -I -B -S`의 표준 라이브러리 및 CPU 합성 객체로 수행했다. 검사 기록은 [validation.json](../../../results/vlm/benchmark/check-ypxuzeq5/validation.json)에 저장했다. 실제 PyTorch 모델 로딩, GPU 추론 및 신규 tegrastats 수집은 수행하지 않았다.
+
+실제 GPU 성능 측정 결과는 아직 없다. 기존 Lab 05-B~D 기능 검증 기록은 성능 기준 수치로 사용하지 않는다. 첫 실행에서 기존 장치·정밀도·Attention 검증 및 Streamer 관측 수 일치 여부, 실제 메모리·GPU 표본 수집과 결과 기록을 확인해야 한다. 공유 RAM 부족 및 시스템 강제 종료 가능성, 자원 수집 지연, 계측 오버헤드가 남아 있다.
+
 ## 후속 실험 계획
 
-Lab 05-D에서 정적으로 확인한 처리 흐름을 바탕으로 Lab 05-E~F에서 기준 성능과 구간별 병목을 측정한다. 기준선에는 모델·Runtime 버전, 이미지 크기와 해상도 처리 방식, 질문·출력 토큰 수, Warm-up과 반복 횟수를 기록할 계획이다. TTFT는 요청 시작부터 첫 출력 토큰까지로 정의하고, 지속 생성 속도는 Decode 구간을 기준으로 측정한다. Jetson의 공유 RAM과 GPU 사용률은 실행 시간과 대응되도록 수집할 계획이다.
+Lab 05-E의 실제 측정 결과를 확보한 후 Lab 05-F에서 구간별 병목을 분석한다.
 
 [이전 Lab 04 · YOLO26n](../lab-04-yolo26n/README.md) · [Lab 목차](../README.md) · [다음 Lab 06 · VLM 최적화](../lab-06-vlm-optimization/README.md)
