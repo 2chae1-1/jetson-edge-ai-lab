@@ -584,12 +584,18 @@ def summarize_requests(requests):
     }
 
 
-def benchmark(warmup, runs, diagnose_phases=False):
+def benchmark(warmup, runs, diagnose_phases=False, variant=None):
+    if variant is not None and diagnose_phases:
+        raise ValueError("Lab 06-F 성능 측정과 단계별 진단은 함께 사용할 수 없습니다.")
     configure_environment(offline=True)
     project_path(RESULT_DIR).mkdir(parents=True, exist_ok=True)
     prefix = "diagnostic-" if diagnose_phases else "run-"
+    if variant is not None:
+        prefix = f"compare-{variant}-"
     output = Path(tempfile.mkdtemp(prefix=prefix, dir=RESULT_DIR))
     purpose = "Lab 05-F 단계별 진단 측정" if diagnose_phases else "Lab 05-E 성능 측정"
+    if variant is not None:
+        purpose = "Lab 06-F BF16 및 전체 down_proj INT4 성능 비교"
     result = new_result(IMAGE_PATH, PROMPT, purpose)
     result["instrumentation"] = {
         "clock": "perf_counter_ns",
@@ -609,6 +615,12 @@ def benchmark(warmup, runs, diagnose_phases=False):
             "phase_timing": "device_synchronized_wall_clock_including_nested_hook_overhead",
             "peak_tracking": "non_overlapping_segments_max",
         })
+    if variant is not None:
+        result["conditions"]["variant"] = variant
+        result["instrumentation"].update({
+            "diagnose_phases": False, "module_hooks": False, "finite_checks": False,
+        })
+        result["replacement"] = {"module_names": [], "module_count": 0}
     result["clock_anchor"] = {"monotonic_ns": perf_counter_ns(), "utc": datetime.now(timezone.utc).isoformat()}
     result["requests"] = []
     loading = result["loading"] = {"timestamps_ns": {}, "status": "FAIL"}
@@ -616,6 +628,11 @@ def benchmark(warmup, runs, diagnose_phases=False):
     try:
         monitor.start()
         image = read_image(IMAGE_PATH, PROMPT, result)
+        if variant is not None:
+            from int4_vlm_smoke_test import IMAGE_SHA256
+
+            if result["image_sha256"] != IMAGE_SHA256:
+                raise RuntimeError("Lab 05-E bus 이미지 SHA-256 불일치")
         torch, device = initialize_runtime(result)
         phases = PhaseObserver(torch, device) if diagnose_phases else None
         try:
@@ -651,6 +668,33 @@ def benchmark(warmup, runs, diagnose_phases=False):
             error = RuntimeError(loading["cuda_memory_error"])
             record_error(loading, error)
             raise error
+        if variant == "int4-all-down-proj":
+            from int4_vlm_smoke_test import (
+                ALL_TARGETS, GROUP_SIZE, INNER_K_TILES, replace_targets, validate_targets,
+            )
+
+            result["conditions"].update({
+                "target_modules": list(ALL_TARGETS), "target_module_count": 28,
+                "group_size": GROUP_SIZE, "inner_k_tiles": INNER_K_TILES,
+            })
+            result["stage"] = "INT4 모듈 교체"
+            quantization = result["quantization"] = {
+                "status": "FAIL", "started_at_ns": perf_counter_ns(),
+            }
+            replacement = result["replacement"]
+            try:
+                validate_targets(torch, device, model, ALL_TARGETS, result.setdefault("target_validation", {}))
+                replace_targets(torch, device, model, ALL_TARGETS, replacement, quantization)
+                if replacement["module_count"] != 28 or set(replacement["module_names"]) != set(ALL_TARGETS):
+                    raise RuntimeError("전체 down_proj INT4 교체 대상 이름 또는 개수 불일치")
+            except (Exception, KeyboardInterrupt) as error:
+                record_error(quantization, error)
+                raise
+            finally:
+                quantization["ended_at_ns"] = perf_counter_ns()
+                quantization["total_s"] = elapsed_seconds(
+                    quantization["started_at_ns"], quantization["ended_at_ns"],
+                )
         for index in range(warmup + runs):
             kind = "warmup" if index < warmup else "measurement"
             request = {
@@ -690,6 +734,11 @@ def benchmark(warmup, runs, diagnose_phases=False):
             monitor.memory, monitor.gpu, stamps.get("load_start"),
             stamps.get("load_end", loading.get("ended_at_ns")),
         )
+        if "quantization" in result:
+            quantization = result["quantization"]
+            quantization["resources"] = resource_summary(
+                monitor.memory, monitor.gpu, quantization["started_at_ns"], quantization.get("ended_at_ns"),
+            )
         for request in result["requests"]:
             stamps = request.get("timestamps_ns", {})
             request["resources"] = resource_summary(
@@ -724,11 +773,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--warmup", type=positive_int, default=1, help="Warm-up 횟수 (기본 1)")
     parser.add_argument("--runs", type=positive_int, help="측정 횟수 (기본 일반 3, 진단 1)")
-    parser.add_argument("--diagnose-phases", action="store_true", help="측정 요청별 동기화된 forward 및 메모리 구간 진단")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--diagnose-phases", action="store_true", help="측정 요청별 동기화된 forward 및 메모리 구간 진단")
+    mode.add_argument("--variant", choices=("bf16", "int4-all-down-proj"),
+                      help="Lab 06-F 비교 구성 (생략 시 기존 Lab 05-E 성능 측정)")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupt_on_signal)
     runs = args.runs if args.runs is not None else (1 if args.diagnose_phases else 3)
-    benchmark(args.warmup, runs, args.diagnose_phases)
+    benchmark(args.warmup, runs, args.diagnose_phases, args.variant)
 
 
 if __name__ == "__main__":
