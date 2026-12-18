@@ -1,4 +1,4 @@
-"""Lab 06-B의 합성 가중치를 이용한 단일 INT4 CUDA Linear 검증."""
+"""Lab 06-B/06-C의 합성 또는 실제 가중치를 이용한 단일 INT4 CUDA Linear 검증."""
 
 import argparse
 from datetime import datetime, timezone
@@ -11,7 +11,10 @@ from statistics import mean
 import sys
 import tempfile
 
-from common import PROJECT_ROOT, configure_environment, project_path
+from common import (
+    MODEL_DIR, MODEL_FILES, MODEL_ID, MODEL_REVISION, PROJECT_ROOT,
+    configure_environment, project_path,
+)
 
 
 DEVICE = "cuda:0"
@@ -23,6 +26,8 @@ WARMUP = 10
 ITERATIONS = 100
 ROUNDS = 3
 RESULT_DIR = PROJECT_ROOT / "results/vlm/int4_linear_check"
+REAL_RESULT_DIR = PROJECT_ROOT / "results/vlm/int4_linear_real_weight_check"
+WEIGHT_KEY = "model.language_model.layers.0.mlp.down_proj.weight"
 
 # PyTorch 2.8.0의 로컬 _meta_registrations.py 및 공식 테스트·CUDA 구현.
 REFERENCES = [
@@ -44,6 +49,46 @@ def check_tensor(tensor, shape, dtype, device):
     if (tuple(tensor.shape) != shape or tensor.dtype != dtype
             or tensor.device != device or not tensor.is_contiguous()):
         raise RuntimeError(f"Tensor 규격 불일치: {tensor_info(tensor)}")
+
+
+def checkpoint_header(stream):
+    """safetensors 헤더에서 대상 Tensor와 파일 내 데이터 범위를 확인한다."""
+    file_bytes = os.fstat(stream.fileno()).st_size
+    if file_bytes != MODEL_FILES["model.safetensors"]:
+        raise RuntimeError("고정 리비전의 체크포인트 파일 크기 불일치")
+    header_bytes = int.from_bytes(stream.read(8), "little")
+    if not 0 < header_bytes <= min(100_000_000, file_bytes - 8):
+        raise RuntimeError("safetensors 헤더 길이 불일치")
+    header = json.loads(stream.read(header_bytes))
+    entry = header[WEIGHT_KEY]
+    if entry["shape"] != [N, K] or entry["dtype"] != "BF16":
+        raise RuntimeError(f"체크포인트 Tensor 규격 불일치: {entry}")
+    start, end = entry["data_offsets"]
+    data_start = 8 + header_bytes
+    if not (0 <= start < end <= file_bytes - data_start and end - start == N * K * 2):
+        raise RuntimeError(f"체크포인트 Tensor 데이터 범위 불일치: {entry}")
+    return {
+        "tensor_key": WEIGHT_KEY, **entry, "file_bytes": file_bytes,
+        "header_bytes": header_bytes, "tensor_bytes": end - start,
+        "file_offset": data_start + start,
+    }
+
+
+def load_checkpoint_weight(torch, device, result):
+    path = project_path(MODEL_DIR / "model.safetensors")
+    with path.open("rb", buffering=0) as stream:
+        metadata = checkpoint_header(stream)
+        result["checkpoint"].update(metadata)
+        result["stage"] = "대상 BF16 Tensor 읽기"
+        # 헤더에서 확인한 단일 Tensor의 바이트 범위만 CPU 버퍼에 읽는다.
+        stream.seek(metadata["file_offset"])
+        data = bytearray(metadata["tensor_bytes"])
+        if stream.readinto(data) != len(data):
+            raise RuntimeError("체크포인트 Tensor 데이터 읽기 실패")
+    if sys.byteorder != "little":
+        raise RuntimeError("little-endian BF16 환경이 필요합니다.")
+    weight = torch.frombuffer(data, dtype=torch.bfloat16).reshape(N, K)
+    return weight.to(device)
 
 
 def quantize(torch, weight):
@@ -113,6 +158,11 @@ def experiment(torch, device, result):
     generator = torch.Generator(device=device).manual_seed(SEED)
     weight = torch.randn((N, K), generator=generator, device=device, dtype=torch.bfloat16)
     inputs = torch.randn((1, K), generator=generator, device=device, dtype=torch.bfloat16)
+    if "checkpoint" in result:
+        # 06-B와 동일한 CUDA RNG 순서로 입력을 생성한 뒤 실제 가중치를 읽는다.
+        del weight
+        result["stage"] = "체크포인트 헤더 확인"
+        weight = load_checkpoint_weight(torch, device, result)
     check_tensor(weight, (N, K), torch.bfloat16, device)
     check_tensor(inputs, (1, K), torch.bfloat16, device)
     result["tensors"] = {"weight_bf16": tensor_info(weight), "input": tensor_info(inputs)}
@@ -187,10 +237,56 @@ def experiment(torch, device, result):
                                  "speedup_A_over_C": averages["A"] / averages["C"]}
 
 
+def load_synthetic_comparison(path, conditions):
+    path = project_path(path).resolve()
+    if not path.is_relative_to(RESULT_DIR.resolve()):
+        raise RuntimeError("06-B 결과 경로가 필요합니다.")
+    with path.open(encoding="utf-8") as stream:
+        baseline = json.load(stream)
+    if (baseline["status"] != "COMPLETED" or not baseline["int4_cuda_execution_success"]
+            or baseline["conditions"] != conditions or "checkpoint" in baseline):
+        raise RuntimeError("완료된 동일 조건의 06-B 결과가 필요합니다.")
+    fields = (
+        "started_at_utc", "command", "conditions", "torch_version", "torch_git_version",
+        "cuda_build", "gpu", "compute_capability", "native_bf16",
+        "allow_bf16_reduced_precision_reduction", "tensors", "scale_bytes", "zero_bytes",
+        "packed_with_params_bytes", "outputs", "accuracy", "timing_batches", "timing_summary",
+    )
+    return {"result_path": str(path), **{key: baseline[key] for key in fields}}
+
+
+def compare_with_synthetic(result):
+    baseline = result["synthetic_comparison"]
+    error_deltas = {}
+    for name, metrics in result["accuracy"].items():
+        current = metrics["relative_l2_error"]
+        previous = baseline["accuracy"][name]["relative_l2_error"]
+        error_deltas[name] = (
+            current - previous if current is not None and previous is not None else None
+        )
+    result["comparison_delta_real_minus_synthetic"] = {
+        "relative_l2_error": error_deltas,
+        "packed_with_params_bytes": result["packed_with_params_bytes"] - baseline["packed_with_params_bytes"],
+        "mean_ms_per_call": {
+            key: value - baseline["timing_summary"]["mean_ms_per_call"][key]
+            for key, value in result["timing_summary"]["mean_ms_per_call"].items()
+        },
+        "speedup_A_over_C": (
+            result["timing_summary"]["speedup_A_over_C"] - baseline["timing_summary"]["speedup_A_over_C"]
+        ),
+    }
+
+
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    project_path(RESULT_DIR).mkdir(parents=True, exist_ok=True)
-    output = Path(tempfile.mkdtemp(prefix="run-", dir=RESULT_DIR)) / "result.json"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--real-weight", action="store_true", help="06-C 실제 가중치 검증")
+    parser.add_argument("--synthetic-result", type=Path, help="비교할 06-B result.json 경로")
+    args = parser.parse_args()
+    if args.real_weight != (args.synthetic_result is not None):
+        parser.error("--real-weight와 --synthetic-result는 함께 지정해야 합니다.")
+    result_dir = REAL_RESULT_DIR if args.real_weight else RESULT_DIR
+    project_path(result_dir).mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="run-", dir=result_dir)) / "result.json"
     result = {
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "command": sys.orig_argv, "working_directory": str(Path.cwd()),
@@ -206,15 +302,40 @@ def main():
         "references": REFERENCES,
         "limitations": [
             "오차 지표는 관측값이며 수치 허용치 판정은 수행하지 않는다. 상대 L2 분모가 0이면 null이다.",
-            "반복되는 동일 합성 가중치와 입력은 캐시·클럭 효과의 영향을 받는다.",
+            ("반복되는 동일 실제 가중치와 합성 입력은 캐시·클럭 효과의 영향을 받는다."
+             if args.real_weight else "반복되는 동일 합성 가중치와 입력은 캐시·클럭 효과의 영향을 받는다."),
             "CUDA Event 묶음 시간에는 반복 호출 사이 GPU 유휴 시간이 반영될 수 있다.",
             "단일 Linear 결과를 전체 VLM Decode 성능으로 일반화할 수 없다.",
             "Scale/Zero 바이트는 한 interleaved Tensor의 각 성분 크기이며 CUDA peak에는 비교용 Tensor와 임시 버퍼가 포함된다.",
             "공식 CUDA 구현은 INT4 가중치를 BF16으로 복원한다. 실제 Jetson의 Tensor Core 명령 사용은 미검증이다.",
         ],
     }
+    if args.real_weight:
+        result["checkpoint"] = {
+            "model_id": MODEL_ID, "model_revision": MODEL_REVISION,
+            "path": str(MODEL_DIR / "model.safetensors"), "tensor_key": WEIGHT_KEY,
+            "load_method": "read-only header and single tensor byte range",
+        }
+        result["input_generation"] = {
+            "device": DEVICE, "seed": SEED, "dtype": "bfloat16", "shape": [1, K],
+            "distribution": "standard_normal", "rng_order": [[N, K], [1, K]],
+        }
+        result["limitations"].append(
+            "실제 가중치에 합성 입력을 사용하므로 모델 응답 품질을 검증하지 않는다. "
+            "06-B와의 비교는 별도 실행의 캐시·클럭·온도 영향을 받는다."
+        )
+        result["limitations"].append(
+            "06-B의 입력 생성 순서를 재현하기 위해 임시 합성 가중치를 생성 후 해제하며, "
+            "CUDA peak에는 이 과정과 실제 가중치 전송의 영향이 포함된다."
+        )
     peak_tracking = False
     try:
+        if args.real_weight:
+            result["stage"] = "06-B 비교 결과 확인"
+            result["synthetic_comparison"] = load_synthetic_comparison(
+                args.synthetic_result, result["conditions"]
+            )
+            result["stage"] = "환경 확인"
         if Path(sys.prefix).resolve() != (PROJECT_ROOT / ".venv-vlm").resolve():
             raise RuntimeError("프로젝트의 .venv-vlm Python이 필요합니다.")
         configure_environment(offline=True)
@@ -240,6 +361,9 @@ def main():
         peak_tracking = True
         with torch.inference_mode():
             experiment(torch, device, result)
+        if args.real_weight:
+            result["stage"] = "06-B 결과 비교"
+            compare_with_synthetic(result)
         result["stage"] = "완료"
         result["status"] = "COMPLETED"
     except (Exception, KeyboardInterrupt) as error:
