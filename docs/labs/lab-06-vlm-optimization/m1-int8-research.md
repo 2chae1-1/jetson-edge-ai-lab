@@ -1,6 +1,6 @@
 # Jetson Orin의 M=1 무패딩 INT8 Linear 조사 및 실험 설계
 
-**상태 · 조사 및 실험 설계 완료 (2026-12-20 현지 시간), 구현·GPU 검증 미수행**
+**상태 · 최초 조사 및 실험 설계 완료 (2026-12-20 현지 시간), 후속 06-H GPU 정수 검증·행렬곱 비교 완료, 실행 경로 조사 준비**
 
 ## 실험 목적 및 배경
 
@@ -192,7 +192,7 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 
 수치 일치와 M=1 실행을 먼저 통과한 구성에 대해 일반 전체 경로 지연 시간을 같은 실행의 BF16과 비교한다. 결과에는 성공·실패 단계, 라이브러리 상태 코드, 실제 논리 형상, dtype, Stream, workspace 및 알고리즘 정보, 원본 배치 시간, 속도비와 오류 지표를 남긴다. 기존 `results/vlm/int8_linear_check/` 원본을 보존하고 후속 무패딩 실험의 신규 결과 경로를 사용한다.
 
-## 검증 결과, 미확인 항목 및 한계
+## 최초 조사 당시 검증 결과, 미확인 항목 및 한계
 
 - **확인 완료** — 설치 PyTorch 2.8.0·CUDA 12.6의 버전, 디스패치 등록·연산 스키마 및 Meta 구현, cuBLAS/cuBLASLt 12.6.1.4와 CUDA C++ 도구 및 헤더, TensorRT 10.3.0, 추가 패키지 부재를 조회했다. 공식 문서의 정수 GEMM 타입·layout·정렬 조건을 비교했고 `m=2048, n=1, k=6144`에 적용할 수 있는 구성을 설계했다. 공개 CUDA `dp4a`의 SM 8.7 적용 근거 및 별도 W8A16 설계를 확인했다.
 - **미확인** — `n=1`의 실제 cuBLAS·cuBLASLt 실행 및 heuristic, Tensor Core 사용, 전용 GEMV 컴파일 및 GPU 정확성, 새 입력과 scale 처리, CUDA Graph capture 지원, 모든 후보의 전체 지연·메모리·실제 모델 품질이다. 이번 조사에서 새 GPU 벤치마크를 생성하지 않았다.
@@ -200,4 +200,225 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 
 ## 후속 검증 진행 상황 (2026-12-20 현지 시간)
 
-Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Orin에서 검증했다. 두 형상·두 Stream·여섯 입력의 24개 CPU INT32 비교와 36개 cuBLAS API 호출이 모두 성공했다. BF16 Linear, M=32 패딩 INT8, M=1 무패딩 INT8의 행렬곱 비교를 별도 구현했으며 GPU 속도 실측은 대기 중이다. 위 조사 당시 미확인 항목 중 해당 정수 실행과 Stream 검증을 완료했다. 전체 W8A8 경로, 다른 후보 및 실제 모델 적용은 후속 범위다. [Lab 06-H 실제 결과 및 측정 설계](README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증)
+Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Orin에서 검증했다. 두 형상·두 Stream·여섯 입력의 24개 CPU INT32 비교와 36개 cuBLAS API 호출이 모두 성공했다. BF16 Linear, M=32 패딩 INT8, M=1 무패딩 INT8의 행렬곱 비교도 일반 SSH GPU에서 완료했다. 측정 전후 INT32 정확 일치 및 BF16 허용 오차 검증을 통과했다. 호스트 포함 및 CUDA Event 중앙값에서 모두 M1이 M32보다 약 2.04배 오래 걸렸다. 위 조사 당시 미확인 항목 중 해당 정수 실행, Stream 검증 및 준비된 행렬곱 단독 시간 비교를 완료했다. 다음 단계는 두 INT8 경로의 API와 실제 커널 추적이다. 전체 W8A8 경로, 다른 후보 및 실제 모델 적용은 후속 범위다. [Lab 06-H 실제 결과 및 측정 설계](README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증)
+
+## 06-H INT8 실행 경로 조사 및 명령 준비
+
+**상태 · 소스 및 설치 환경 조사 완료, 프로파일링 명령 준비 (2026-12-20 현지 시간)**
+
+[성공 벤치마크 원본](../../../results/vlm/int8_m1_gemmex_benchmark/run-pznyj8v7/result.json)에서 M1이 M32보다 호스트 포함 및 CUDA Event 모두 약 2.04배 오래 걸렸다. 동일 입력 코드의 INT32 결과는 정확히 일치했다. 다음 단계의 목적은 두 경로의 라이브러리 호출 및 실제 CUDA 커널을 확인하는 것이다.
+
+### API·전치·메모리 배치·알고리즘 설정 대조
+
+[벤치마크 소스](../../../src/vlm/int8_m1_gemmex_benchmark.py)의 호출과 원본 Tensor 정보를 설치된 PyTorch 2.8.0의 공개 v2.8.0 소스와 대조했다. M32는 `_int_mm_out_cuda`에서 `cublasCommonArgs`를 통해 행 우선 출력의 전치에 맞춰 피연산자 순서를 변경한 뒤 `int8_gemm`을 호출한다. 아래 M32의 BLAS 값은 해당 소스와 실제 JSON의 shape·stride를 이용한 정적 도출값이다. 설치된 wheel의 런타임 인자 및 내부 알고리즘은 API 로그로 확인할 예정이다. [PyTorch Blas.cpp](https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/native/cuda/Blas.cpp#L59-L178) · [`_int_mm_out_cuda`](https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/native/cuda/Blas.cpp#L943-L983) · [`int8_gemm`](https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/cuda/CUDABlas.cpp#L1947-L2037)
+
+| 항목 | M32 패딩 | M1 무패딩 |
+| --- | --- | --- |
+| Python 호출 | `torch._int_mm(padded, weight_int.T, out=output)` | `ctypes` 경유 `Cublas.gemm` |
+| BLAS API | `cublasLtMatmul` (공개 소스 CUDA 분기) | `cublasGemmEx` |
+| 입력 shape / stride | [32, 6144] / [6144, 1] | [1, 6144] / [6144, 1] |
+| 가중치 shape / stride (호출자) | [6144, 2048] / [1, 6144] (전치 view) | [2048, 6144] / [6144, 1] |
+| INT32 출력 shape / stride | [32, 2048] / [2048, 1] | [1, 2048] / [2048, 1] |
+| BLAS m, n, k | 2048, 32, 6144 | 2048, 1, 6144 |
+| BLAS A 원본 / layout | 가중치 공유 저장소, column-major [6144, 2048] | 동일 |
+| BLAS B 원본 / layout | 패딩 입력, column-major [6144, 32] | 입력, column-major [6144, 1] |
+| BLAS C/D layout | column-major [2048, 32], C와 D 동일 버퍼 | C column-major [2048, 1] |
+| transa / transb | T / N | T / N |
+| lda / ldb / ldc | 6144 / 6144 / 2048 (ldd=2048) | 6144 / 6144 / 2048 |
+| 피연산자 / 계산 / 출력 | CUDA_R_8I / CUBLAS_COMPUTE_32I / CUDA_R_32I | 동일 |
+| alpha / beta | INT32 1 / 0 (host scalar) | INT32 1 / 0, 명시적 HOST pointer mode |
+| 알고리즘 인자 | CUDA 분기에서 `algo=nullptr`, 라이브러리 선택 | `CUBLAS_GEMM_DEFAULT=-1`, 라이브러리 선택 |
+| workspace 인자 | CUDA 분기에서 `nullptr, 0` | 별도 workspace 지정 없음, handle의 라이브러리 관리 |
+| Stream / handle | PyTorch 현재 Stream 및 cuBLASLt handle | 별도 재사용 cuBLAS handle에 동일 기본 Stream 연결 |
+
+M32의 전치 view 생성은 측정 전에 끝났고, 가중치 저장소 12 MiB는 M1과 공유한다. 외부 입력·출력 저장 크기는 M32 192 KiB / 256 KiB, M1 6 KiB / 8 KiB이다. 두 경로의 소스상 BLAS 전치와 leading dimension은 동일하다. 실제 내부 workspace 크기, 변환·복사 커널 유무, 선택된 알고리즘과 타일 구성은 추적을 통해 확인해야 한다. 형상 차이와 API 차이가 동시에 존재하므로 각 요인의 인과적 기여를 현재 결과에서 분리할 수 없다.
+
+### 기존 프로파일링 도구 조사 결과
+
+| 도구 | 현재 설치 환경 확인 | 후속 확인 범위 |
+| --- | --- | --- |
+| Nsight Compute | `/usr/local/cuda/bin/ncu`, 버전 2024.3.1.0 (build 34702747), PATH에는 없음 | NVTX 범위의 커널명·launch 수·grid/block·`gpu__time_duration.sum`, 지원 시 추가 INT8 Tensor 명령 카운터 |
+| Nsight Systems / nvprof | PATH에서 미발견, 확인한 CUDA bin 및 NVIDIA 도구 경로에서 nsys 미발견 | 현재 확보된 도구 우선 사용 |
+| PyTorch Profiler | 기존 `.venv-vlm`에 `torch.profiler`, `torch.autograd.kineto_available() == True`, NVTX 모듈 존재 | CUPTI CUDA activity 추적 시 커널명·개별 duration·호스트 제출 확인 가능성 |
+| CUPTI | `/usr/local/cuda/lib64/libcupti.so.2024.3.1` 및 CUDA 12.6 CUPTI 패키지 존재 | 실제 activity 수집 가능 여부는 미실행 |
+| tegrastats | `/usr/bin/tegrastats` | 보조적인 GPU·EMC·온도 관측 |
+
+`ncu --version` 및 `--help`의 NVTX, metric, CSV, export/import, cache/clock 옵션을 확인했다. 설치된 Nsight Compute section 파일에 `gpu__time_duration.sum`과 INT8 관련 `sm__inst_executed_pipe_tensor_op_imma` 계열 지표가 있다. 실제 SM 8.7 지원 지표와 수집 권한은 일반 SSH에서 확인해야 한다. [Lab 04 TF32 추적](../../yolo_benchmark.md#tf32-커널-추적)에서 동일 장치의 Nsight Compute 사용 이력이 있다. 현재 `/proc/driver/nvidia/params`에는 `RmProfilingAdminOnly: 1`이 기록돼 있어 일반 사용자 카운터 수집이 제한될 가능성이 있다. 권한 오류가 발생하면 오류 내용을 기록하고 기존 PyTorch Profiler의 activity 추적을 확인한다. 관리자 권한이나 시스템 설정 변경이 필요한 경우 별도 승인이 필요하다.
+
+조회에 사용한 명령은 다음과 같다. CUDA 연산이나 프로파일링은 실행하지 않았다.
+
+```bash
+command -v nsys ncu nvprof tegrastats
+/usr/local/cuda/bin/ncu --version
+/usr/local/cuda/bin/ncu --help
+dpkg-query -W '*nsight*' '*cupti*'
+ls -l /usr/local/cuda/lib64/libcupti*
+rg -n 'gpu__time_duration|sm__inst_executed_pipe_tensor_op_imma' /opt/nvidia/nsight-compute/2024.3.1/sections
+rg -i 'profil|restrict' /proc/driver/nvidia/params
+./.venv-vlm/bin/python -B - <<'PY'
+import sys
+sys.path.insert(0, "src/vlm")
+from common import configure_environment
+configure_environment(offline=True)
+import torch
+print(torch.__version__, torch.version.cuda)
+print(torch.autograd.kineto_available())
+print(torch.profiler.__file__, torch.cuda.nvtx.__file__)
+print(torch.ops.aten._int_mm.out._schema)
+print(torch._C._dispatch_has_kernel_for_dispatch_key("aten::_int_mm.out", "CUDA"))
+PY
+```
+
+### 일반 SSH 실행 명령 (준비 완료, 실행 전)
+
+아래 명령은 차후 실행 시에만 새 진단 폴더와 임시 Python 실행 파일을 만든다. 기존 벤치마크의 `experiment()`를 재사용해 입력·검증·handle 설정을 동일하게 유지한다. 임시 실행 파일에서 `measure_paths`를 교체하여 기존 일반 타이밍 루프 대신 경로별 Warm-up 이후 선택한 INT8 호출 한 번을 추적한다. 전후 정확성 검증은 기존 코드가 수행하며 진단 결과와 보고서를 `results/vlm/int8_m1_gemmex_profile/`에 보관한다.
+
+```bash
+cd /home/linux/jetson-edge-ai-lab
+mkdir -p results/vlm/int8_m1_gemmex_profile
+profile_dir=$(mktemp -d "$PWD/results/vlm/int8_m1_gemmex_profile/run-XXXXXXXX")
+mkdir -p "$profile_dir/tmp"
+export TMPDIR="$profile_dir/tmp"
+export PYTORCH_TUNABLEOP_ENABLED=0
+
+cat > "$profile_dir/profile_paths.py" <<'PY'
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "src/vlm"))
+from common import configure_environment
+configure_environment(offline=True)
+import torch
+import int8_m1_gemmex_benchmark as benchmark
+
+parser = argparse.ArgumentParser()
+parser.add_argument("mode", choices=("api", "trace", "ncu"))
+parser.add_argument("path", choices=("int8_m32", "int8_m1"))
+args = parser.parse_args()
+directory = Path(__file__).resolve().parent
+prefix = directory / f"{args.mode}-{args.path}"
+result = {
+    "command": sys.orig_argv,
+    "started_at_utc": datetime.now(timezone.utc).isoformat(),
+    "diagnostic_only": True,
+    "mode": args.mode,
+    "path": args.path,
+    "status": "FAIL",
+    "torch_version": torch.__version__,
+    "torch_git_version": torch.version.git_version,
+    "cuda_build": torch.version.cuda,
+    "warmup_per_path": benchmark.WARMUP,
+    "profiled_calls": 1,
+}
+
+def profile_paths(torch, operations, stream, result):
+    for operation in operations.values():
+        for _ in range(benchmark.WARMUP):
+            operation()
+    stream.synchronize()
+    result["stage"] = "진단 호출"
+
+    if args.mode == "trace":
+        with torch.profiler.profile(activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]) as profiler:
+            with torch.profiler.record_function(args.path):
+                operations[args.path]()
+                stream.synchronize()
+        profiler.export_chrome_trace(str(prefix) + ".json.trace")
+    else:
+        torch.cuda.nvtx.range_push(args.path)
+        try:
+            operations[args.path]()
+            stream.synchronize()
+        finally:
+            torch.cuda.nvtx.range_pop()
+
+benchmark.measure_paths = profile_paths
+try:
+    if torch.__version__ != "2.8.0" or torch.version.cuda != "12.6":
+        raise RuntimeError("PyTorch 2.8.0 및 CUDA 12.6 필요")
+    device = torch.device("cuda:0")
+    with torch.cuda.device(device), torch.inference_mode():
+        result["gpu"] = torch.cuda.get_device_name(device)
+        result["compute_capability"] = torch.cuda.get_device_capability(device)
+        benchmark.experiment(torch, device, result)
+    result["status"] = "COMPLETED"
+except Exception as error:
+    result.update(error_type=type(error).__name__, error=str(error))
+    raise
+finally:
+    result["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+    with Path(str(prefix) + ".metadata.json").open("x") as file:
+        json.dump(result, file, indent=2, ensure_ascii=False, allow_nan=False)
+PY
+```
+
+1. API 호출 로깅은 별도 프로세스에서 두 경로의 형상과 알고리즘·workspace 정보가 실제 로그에 나타나는지 확인한다. 준비와 검증에서도 GEMM이 호출되므로 로그의 API 이름과 m/n/k로 경로를 확인한다. 로그에서 확인 가능한 항목만 기록한다. [CUDA 12.6.2 cuBLAS logger](https://docs.nvidia.com/cuda/archive/12.6.2/cublas/index.html#cublasloggerconfigure) · [cuBLASLt logging](https://docs.nvidia.com/cuda/archive/12.6.2/cublas/index.html#cublaslt-logging)
+
+```bash
+CUBLAS_LOGINFO_DBG=1 CUBLAS_LOGDEST_DBG="$profile_dir/cublas.log" \
+CUBLASLT_LOG_LEVEL=5 CUBLASLT_LOG_FILE="$profile_dir/cublaslt.log" \
+./.venv-vlm/bin/python -B "$profile_dir/profile_paths.py" api int8_m32 \
+  > "$profile_dir/api.stdout.log" 2>&1
+rg -i 'gemmex|ltmatmul|algo|workspace|transa|transb' "$profile_dir"/*.log
+```
+
+2. CUPTI 기반 PyTorch Profiler의 CUDA activity 수집을 확인한다. 두 경로를 각각 별도 프로세스로 실행하고 trace에서 실제 GPU kernel event의 이름, 개수, duration(Chrome trace의 us 단위)을 확인한다. 외부 ctypes cuBLAS 호출의 activity가 누락되거나 CPU 이벤트만 기록될 경우 해당 경로의 커널 추적은 미확인으로 남긴다.
+
+```bash
+for path in int8_m32 int8_m1; do
+  ./.venv-vlm/bin/python -B "$profile_dir/profile_paths.py" trace "$path" \
+    > "$profile_dir/trace-$path.log" 2>&1
+done
+./.venv-vlm/bin/python -B - "$profile_dir" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+for trace in sorted(Path(sys.argv[1]).glob("trace-*.json.trace")):
+    events = json.loads(trace.read_text())["traceEvents"]
+    kernels = [event for event in events if event.get("cat") == "kernel"]
+    print(trace.name, "kernel count:", len(kernels))
+    for event in kernels:
+        print(event["name"], event.get("dur"), "us")
+PY
+```
+
+3. Nsight Compute에서는 NVTX push/pop의 기본 도메인 범위 이름 뒤에 `/`를 붙여 해당 호출이 제출한 모든 커널을 수집한다. 먼저 설치 도구와 metric 제공 여부를 조회한다. 명령에서 `--clock-control none` 및 `--cache-control none`을 사용한다. 설치된 section 경로와 프로젝트 내부 임시 경로를 사용하며, 외부 저장소 또는 잠금 파일이 필요하다는 오류가 발생하면 그 경로를 확인해 승인 후 진행한다.
+
+```bash
+ncu=/usr/local/cuda/bin/ncu
+sections=/opt/nvidia/nsight-compute/2024.3.1/sections
+"$ncu" --version > "$profile_dir/ncu-version.txt"
+"$ncu" --config-file off --section-folder "$sections" \
+  --query-metrics --query-metrics-mode all > "$profile_dir/ncu-metrics.txt" 2>&1
+rg 'gpu__time_duration.sum|sm__inst_executed_pipe_tensor_op_imma|sm__ops_path_tensor_src_int8' \
+  "$profile_dir/ncu-metrics.txt"
+```
+
+```bash
+for path in int8_m32 int8_m1; do
+  "$ncu" --config-file off --section-folder "$sections" \
+    --clock-control none --cache-control none --nvtx --nvtx-include "$path/" \
+    --metrics gpu__time_duration.sum --export "$profile_dir/ncu-$path" \
+    ./.venv-vlm/bin/python -B "$profile_dir/profile_paths.py" ncu "$path" \
+    > "$profile_dir/ncu-$path.log" 2>&1
+  "$ncu" --config-file off --import "$profile_dir/ncu-$path.ncu-rep" \
+    --page raw --csv > "$profile_dir/ncu-$path.csv"
+done
+```
+
+`gpu__time_duration.sum` 컬럼의 단위를 CSV 헤더에서 확인한다. 커널명, grid/block 크기, 호출 개수와 시간을 기록하고 필요하면 조회에서 실제 지원이 확인된 INT8 Tensor 명령 카운터를 별도 진단 실행에 추가한다. Tensor Core 관련 카운터가 실행된 커널에서 유효한 값으로 수집되는지 확인하며, 미지원·권한 오류·누락은 미확인으로 기록한다. 실제 병목은 커널과 메모리·실행 지표를 함께 검토하며 커널명이나 API 이름만으로 확정하지 않는다.
+
+프로파일러 instrumentation, kernel replay 및 로깅이 실행 조건에 영향을 줄 수 있다. 여기서 얻은 개별 커널 시간 및 호스트 제출 시간을 일반 벤치마크 중앙값이나 속도비 계산에 포함하지 않는다. 특히 trace 커널 시간과 Nsight Compute replay 시간을 각각의 진단 값으로 다룬다.
+
+### 검증 결과 및 남은 항목
+
+- **확인 완료** — 원본의 dtype·shape·stride·storage 공유 및 M1 호출 인자, 공개 PyTorch 2.8.0 CUDA 분기의 M32 호출 설정, 설치 도구·라이브러리·프로파일러 모듈 및 옵션을 조회했다.
+- **미확인** — 일반 SSH에서의 실제 로그 인자, 커널 activity 수집과 권한, 알고리즘 ID, 실제 커널 시간, INT8 Tensor Core 실행 및 병목. 위 명령의 Bash 문법과 내장 Python 구문은 검사했으며 GPU 실행은 후속 작업이다.
+- **잠재적 위험** — 도구의 카운터 권한, 외부 ctypes 호출 activity 누락, 프로파일러 replay·커널 캐시 영향, 공개 소스와 설치 wheel 간 빌드 차이, GPU 상태 변동.
