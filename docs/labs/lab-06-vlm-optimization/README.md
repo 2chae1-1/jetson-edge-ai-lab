@@ -1,6 +1,6 @@
 # Lab 06. VLM Optimization
 
-**상태 · In Progress (06-F 측정·분석 완료, 06-G W8A8·32행 패딩 경로 탐색 완료)**
+**상태 · In Progress (06-F 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 첫 단계 구현·GPU 검증 대기)**
 
 [Lab 05](../lab-05-vlm-deployment/README.md)의 VLM 기준선에 최적화를 적용하고, Jetson Orin Nano Super에서 메모리·지연 시간·답변 품질의 변화를 비교한다. 적용 범위는 선정 모델과 Runtime의 연산 지원에 따라 결정한다.
 
@@ -13,6 +13,7 @@
 | 06-E | TensorRT | Vision Encoder 또는 LLM 서브그래프의 변환 가능성과 엔진 실행 범위 확인 |
 | 06-F | Comparative Benchmark | 같은 이미지, 질문, 생성 조건에서 기준선과 최적화 구성을 반복 측정 |
 | 06-G | INT8 단일 Linear | W8A8·32행 패딩 CUDA 적용 가능성, 전체 경로 비용 및 버퍼 재사용 검증 완료 |
+| 06-H | 무패딩 M=1 INT8 GEMM | `cublasGemmEx` 직접 호출의 GPU 실행 및 INT32 정확성 검증 |
 
 06-F의 전체 `down_proj` INT4 비교 측정과 분석을 완료했다. 06-B의 INT4 가중치 적용 가능성은 해당 28개 Linear에서 확인했다. 06-G에서는 합성 단일 레이어 W8A8·32행 패딩 경로의 GPU 재현 측정, 단계별 비용 진단 및 고정 버퍼 재사용 검증을 완료했다. 재사용으로 INT8 전체 경로의 중앙값이 약 18.5% 감소했으나 BF16보다 약 1.84배 길었다. 해당 경로의 탐색은 종료하며 전체 모델 교체와 추가 최적화 구현은 진행하지 않는다. 다른 INT8 구현과 실제 모델에 관한 성능·품질은 미검증이다. FP16, 정량적 답변 품질 비교, Vision Token Compression, KV Cache 길이별 분석 및 TensorRT 변환·실행 검증 목표가 남아 Lab 06 전체는 진행 중이다.
 
@@ -330,5 +331,44 @@ cd /home/linux/jetson-edge-ai-lab
 - 일반 SSH 탐색, GPU 재현 측정, M=32 정수 연산·BF16 복원 검증, 비용 진단 및 고정 버퍼 재사용의 GPU 실행·성능 검증으로 **06-G의 합성 단일 레이어 W8A8·32행 패딩 경로 탐색을 완료했다.** 현재 경로는 버퍼 재사용 후에도 BF16보다 느려 전체 모델 교체 및 추가 최적화 구현을 진행하지 않는다.
 - 해당 결과의 적용 범위는 Jetson Orin의 PyTorch 2.8.0/CUDA 12.6 환경, 고정 M=1 입력과 32행 패딩, 합성 `down_proj` 형상, 대칭 동적 W8A8 구현이다. INT8 전반으로 결론을 일반화하지 않는다. 실제 모델의 INT8 가중치·활성값, 전체 모델 Decode 성능·메모리·답변 품질, 다른 양자화와 행렬곱 구현, 작은 M 전용 커널, CUDA Graph·커널 융합·직접 cuBLAS 호출·TensorRT INT8 실행은 미검증이다.
 - 잠재적 위험 및 해석의 한계는 합성 입력 반복에 따른 캐시 효과, GPU 전력 모드·클럭·온도 미제어, 3라운드 측정의 변동, 고정 버퍼의 상주 메모리 및 동시 접근 시 상태 관리, PyTorch 비공개 연산의 버전별 제약이다. 커널별 실행 및 Tensor Core 사용, 메모리 대역폭, 정확한 계측 오버헤드는 미확인이다.
+
+## Lab 06-H. 무패딩 M=1 INT8 GEMM 실행 검증
+
+**상태 · 첫 단계 구현 및 사전 검증 완료, 일반 SSH GPU 실행 대기 (2026-12-20 현지 시간)**
+
+### 실험 목적 및 환경
+
+[M=1 INT8 조사 및 실험 설계](m1-int8-research.md)의 첫 후보인 `cublasGemmEx` 직접 호출을 구현했다. Decode의 M=1 입력에서 패딩 없는 INT8 정수 곱의 CUDA 실행 및 INT32 결과 정확성을 확인하는 실험이다. 06-G의 완료 상태와 측정 기록을 보존한다. 입력은 직접 생성한 INT8 Tensor이며 이번 단계는 양자화·복원 및 지연 시간 측정 이전의 정수 연산 검증이다.
+
+기존 Jetson Orin(SM 8.7)의 `.venv-vlm` Python 3.10.12, PyTorch 2.8.0(CUDA 12.6 빌드), 시스템 cuBLAS 12.6.1.4를 사용한다. [int8_m1_gemmex_check.py](../../../src/vlm/int8_m1_gemmex_check.py)는 Python 표준 라이브러리 `ctypes`로 `/usr/local/cuda/lib64/libcublas.so.12`를 로딩하고, 설치된 `cublas_api.h`와 `library_types.h`의 함수 인자와 enum을 명시한다. 추가 패키지나 별도 확장 컴파일은 필요하지 않다.
+
+### 구현 및 검증 조건
+
+| 검증 형상 | 가중치 W | 입력 x | 출력 y | BLAS `m, n, k` | `lda, ldb, ldc` |
+| --- | --- | --- | --- | --- | --- |
+| 소형 | `[16, 32]` | `[1, 32]` | `[1, 16]` | 16, 1, 32 | 32, 32, 16 |
+| 목표 down_proj | `[2048, 6144]` | `[1, 6144]` | `[1, 2048]` | 2048, 1, 6144 | 6144, 6144, 2048 |
+
+cuBLAS는 기본 column-major 형식을 사용한다. row-major `W[N,K]`의 저장소를 column-major `A[K,N]`으로 해석하고 `transa=CUBLAS_OP_T`를 적용한다. 입력 저장소는 column-major `B[K,1]`(`transb=CUBLAS_OP_N`), 출력 저장소는 column-major `C[N,1]`로 해석하며 동일 메모리의 PyTorch 출력 형상은 `[1,N]`이다. 두 입력 타입은 `CUDA_R_8I`, 누산은 `CUBLAS_COMPUTE_32I`, 출력은 `CUDA_R_32I`이고 `CUBLAS_GEMM_DEFAULT`, host pointer mode, INT32 `alpha=1`, `beta=0`을 지정한다. 두 형상의 leading dimension은 4의 배수이며 실제 Tensor의 주소 정렬·형상·dtype·장치·연속성을 검사한다. [cuBLAS 12.6.2 GemmEx 공식 문서](https://docs.nvidia.com/cuda/archive/12.6.2/cublas/index.html#cublasgemmex)
+
+- CPU seed 42의 [-127, 127] 균등 정수 입력·가중치를 생성하고 가중치 두 행에 반대 부호의 경계값을 배치한다. 목표 형상의 양수 경계 입력에서 첫 출력 참조는 99,096,449로 FP32가 정확하게 표현할 수 없는 정수값이다. 누산 절댓값 최대치는 `6144 × 127² = 99,096,576`으로 INT32 범위 내다. CPU INT32 내적을 참조로 준비한다.
+- 각 형상에 대해 CUDA 기본 Stream 및 신규 non-default Stream에서 검증한다. 해당 PyTorch Stream을 활성화한 상태에서 현재 장치와 Stream을 확인하고 `cublasSetStream_v2`로 handle에 연결한 뒤 `cublasGetStream_v2` 반환값과 비교한다.
+- 각 Stream에서 `original`, `zero`, `negative`, `positive_limit`, `negative_limit`, `original_again` 순으로 입력을 교체한다. 같은 입력·출력 버퍼에 GPU 입력 복사, GEMM, 출력 snapshot 복사를 연속 제출하고 호출 사이에 명시적인 동기화를 수행하지 않는다. 제출을 마친 뒤 해당 Stream을 동기화하고 6개 INT32 출력 전체를 CPU 참조와 비교한다. 따라서 전체 성공 시 2개 형상 × 2개 Stream × 6개 입력의 24개 정수 비교가 모두 정확히 일치해야 한다.
+- cuBLAS API마다 반환 코드·상태명·오류 문자열을 기록한다. 개별 형상 및 Stream 실패 시 해당 오류와 성공했던 제출 목록을 보존하고 다른 형상·Stream의 실행도 시도한다. 비교 실패 시 불일치 개수, 최초 불일치 채널과 참조·실제 값, 최대 절대 차이를 기록한다. 제출된 CUDA 작업은 Tensor 수명이 끝나기 전에 동기화하며 cuBLAS handle은 종료 시 해제한다.
+
+### 일반 SSH 실행 명령
+
+```bash
+cd /home/linux/jetson-edge-ai-lab
+./.venv-vlm/bin/python -B src/vlm/int8_m1_gemmex_check.py
+```
+
+실행별 `results/vlm/int8_m1_gemmex_check/run-*/result.json`에 실행 명령, 환경, 조건, cuBLAS 라이브러리 버전, 형상·Stream·정확성 검사 및 오류를 저장한다. 성공 판정은 최상위 `status=COMPLETED`, `int8_cuda_execution_success=true`, 소형·목표 각각의 두 Stream `status=PASS`, 각 Stream의 `stream_match=true`, `stream_synchronized=true`, `buffer_pointers_stable=true`, 모든 `checks.exact_int32_match=true` 및 모든 cuBLAS API 반환 코드 0이다.
+
+### 실제 사전 검증과 한계
+
+- 기존 Python 환경에서 `ctypes`로 실제 cuBLAS 라이브러리 및 함수 심볼을 로딩하고 성공 상태명과 19개 `cublasGemmEx` 인자 규격을 확인했다. 소형·목표 형상에서 CPU INT32 참조를 독립적인 INT64 원소곱·합산과 대조했으며 영벡터, 부호 반전, 경계값, 원래 입력 재호출이 일치했다. 호출을 대체해 기록한 인자로 BLAS layout, 전치, 타입, alpha/beta, Tensor 주소 및 계산 타입 설정을 점검했다. 소형 CPU 대체 실행으로 연속 호출·snapshot 검사 및 Stream 연결 기록 구조를 확인했고, 모의 cuBLAS `CUBLAS_STATUS_NOT_SUPPORTED`(15) 반환 코드의 저장과 예외 전파를 확인했다. 인위적인 한 원소 불일치의 검출, VLM Python 구문, CLI 도움말 검사도 통과했다. GPU의 수치·Stream 검증은 아직 수행하지 못했다.
+- Codex 실행 환경에서 신규 명령을 실행했으나 `NvRmMemInitNvmap failed`, `CUDA unknown error`가 발생했다. [실패 JSON](../../../results/vlm/int8_m1_gemmex_check/run-zf8mllrc/result.json)에 `status=FAIL`, `stage=환경 확인`, `cuda_available=false`, `cases={}`와 오류가 기록됐다. cuBLAS GEMM은 실행되지 않았으며, 일반 SSH의 새 GPU 결과가 필요하다.
+- 이번 단계의 미검증 범위는 SM 8.7의 `n=1` cuBLAS 실제 실행 지원, 24개 GPU 수치 비교 및 Stream 연속 호출 검증이다. Tensor Core 사용, 내부 타일링, 실측 성능 역시 미확인이다. cuBLAS의 주소·stride 조건, 동기화 오류 및 라이브러리의 알고리즘 선택이 잠재적 변수다. 양자화 융합, cuBLASLt, CUDA Graph 및 전체 모델 교체는 이후 범위로 둔다.
 
 [Lab 목차](../README.md)
