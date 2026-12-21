@@ -35,14 +35,68 @@ def quantize_rows(torch, tensor):
 
 def prepare_input(torch, inputs):
     quantized, scale = quantize_rows(torch, inputs)
-    padded = torch.nn.functional.pad(quantized, (0, 0, 0, PADDED_M - inputs.size(0)))
-    return padded, scale
+    return pad_input(torch, quantized), scale
+
+
+def pad_input(torch, quantized):
+    return torch.nn.functional.pad(quantized, (0, 0, 0, PADDED_M - quantized.size(0)))
+
+
+def restore_output(torch, accumulated, input_scale, weight_scale):
+    return (accumulated[:input_scale.size(0)].float() * input_scale * weight_scale.T).to(torch.bfloat16)
 
 
 def int8_linear(torch, inputs, weight_transposed, weight_scale):
     padded, input_scale = prepare_input(torch, inputs)
     accumulated = torch._int_mm(padded, weight_transposed)
-    return (accumulated[:inputs.size(0)].float() * input_scale * weight_scale.T).to(torch.bfloat16)
+    return restore_output(torch, accumulated, input_scale, weight_scale)
+
+
+def copy_padded_input(quantized, buffer):
+    # 고정 M=1 경로에서 나머지 행은 초기화한 0을 유지한다.
+    buffer[:quantized.size(0)].copy_(quantized)
+    return buffer
+
+
+def int8_linear_reuse(torch, inputs, weight_transposed, weight_scale, padded_buffer, output_buffer):
+    quantized, input_scale = quantize_rows(torch, inputs)
+    padded = copy_padded_input(quantized, padded_buffer)
+    accumulated = torch._int_mm(padded, weight_transposed, out=output_buffer)
+    return restore_output(torch, accumulated, input_scale, weight_scale)
+
+
+def prepare_reuse(torch, device, inputs, weight_transposed, weight_scale, result):
+    padded_buffer = torch.zeros((PADDED_M, K), dtype=torch.int8, device=device)
+    output_buffer = torch.empty((PADDED_M, N), dtype=torch.int32, device=device)
+    pointers = (padded_buffer.data_ptr(), output_buffer.data_ptr())
+    verification = result["buffer_reuse"] = {
+        "status": "FAIL",
+        "padded_buffer": tensor_info(padded_buffer),
+        "output_buffer": tensor_info(output_buffer),
+        "checks": [],
+    }
+    # 서로 다른 입력을 순차 호출하여 이전 호출의 값 또는 scale이 남는지 검사한다.
+    for name, sample in (("original", inputs), ("zero", torch.zeros_like(inputs)),
+                         ("negative_half", -inputs * 0.5), ("original_again", inputs)):
+        expected_pad, scale = prepare_input(torch, sample)
+        expected_int = torch._int_mm(expected_pad, weight_transposed)
+        expected = restore_output(torch, expected_int, scale, weight_scale)
+        actual = int8_linear_reuse(
+            torch, sample, weight_transposed, weight_scale, padded_buffer, output_buffer
+        )
+        torch.cuda.synchronize(device)
+        check_tensor(actual, (1, N), torch.bfloat16, device)
+        checks = {
+            "padded_input_match": torch.equal(padded_buffer, expected_pad),
+            "int32_output_match": torch.equal(output_buffer, expected_int),
+            "bf16_output_match": torch.equal(actual, expected),
+            "buffer_pointers_stable": pointers == (padded_buffer.data_ptr(), output_buffer.data_ptr()),
+        }
+        verification["checks"].append({"input": name, **checks})
+        if not all(checks.values()):
+            raise RuntimeError(f"버퍼 재사용 검증 실패: {name}, {checks}")
+    verification["status"] = "PASS"
+    return padded_buffer, output_buffer
 
 
 def measure(torch, operation, device):
@@ -57,7 +111,30 @@ def measure(torch, operation, device):
     return {"elapsed_ms": elapsed_ms, "ms_per_call": elapsed_ms / ITERATIONS}
 
 
-def experiment(torch, device, result):
+def measure_paths(torch, device, operations, result, batch_key):
+    result["stage"] = f"{batch_key} Warm-up"
+    for operation in operations.values():
+        for _ in range(WARMUP):
+            operation()
+    torch.cuda.synchronize(device)
+
+    result["stage"] = f"{batch_key} perf_counter 동기화 묶음 측정"
+    batches = result[batch_key] = []
+    for index in range(ROUNDS):
+        order = list(operations)
+        if index % 2:
+            order.reverse()
+        batch = {"round": index + 1, "order": order, "measurements": {}}
+        batches.append(batch)
+        for key in order:
+            batch["measurements"][key] = measure(torch, operations[key], device)
+    return {
+        key: median(batch["measurements"][key]["ms_per_call"] for batch in batches)
+        for key in operations
+    }
+
+
+def experiment(torch, device, result, diagnose_costs=False):
     result["stage"] = "합성 Tensor 및 INT8 가중치 준비"
     generator = torch.Generator(device=device).manual_seed(SEED)
     weight = torch.randn((N, K), generator=generator, device=device, dtype=torch.bfloat16)
@@ -132,35 +209,61 @@ def experiment(torch, device, result):
     if not result["accuracy"]["all_finite"]:
         raise RuntimeError("비유한 출력이 관측되었습니다.")
 
-    result["stage"] = "Warm-up"
-    for operation in operations.values():
-        for _ in range(WARMUP):
-            operation()
-    torch.cuda.synchronize(device)
+    if diagnose_costs:
+        result["stage"] = "패딩 및 INT32 출력 버퍼 재사용 검증"
+        padded_buffer, output_buffer = prepare_reuse(torch, device, inputs, weight_transposed, weight_scale, result)
+        operations["int8_full_reuse"] = partial(
+            int8_linear_reuse, torch, inputs, weight_transposed, weight_scale, padded_buffer, output_buffer
+        )
+        result["timing_paths"]["int8_full_reuse"] = (
+            "M=1 dynamic input quantization, copy to pre-zeroed M=32 input buffer, "
+            "_int_mm.out with preallocated INT32 output, first row slice, FP32 scaling, BF16 conversion"
+        )
 
-    result["stage"] = "perf_counter 동기화 묶음 측정"
-    batches = result["timing_batches"] = []
-    for index in range(ROUNDS):
-        order = list(operations)
-        if index % 2:
-            order.reverse()
-        batch = {"round": index + 1, "order": order, "measurements": {}}
-        batches.append(batch)
-        for key in order:
-            batch["measurements"][key] = measure(torch, operations[key], device)
-    medians = {
-        key: median(batch["measurements"][key]["ms_per_call"] for batch in batches)
-        for key in operations
-    }
+    medians = measure_paths(torch, device, operations, result, "timing_batches")
     result["timing_summary"] = {
         "median_ms_per_call": medians,
         "speedup_bf16_over_int8_full": medians["bf16"] / medians["int8_full"],
         "speedup_bf16_over_int8_matmul": medians["bf16"] / medians["int8_matmul"],
     }
+    if diagnose_costs:
+        result["timing_summary"].update({
+            "speedup_int8_full_over_reuse": medians["int8_full"] / medians["int8_full_reuse"],
+            "speedup_bf16_over_int8_full_reuse": medians["bf16"] / medians["int8_full_reuse"],
+        })
+        result["stage"] = "단계별 독립 측정용 중간 Tensor 준비"
+        quantized, scale = quantize_rows(torch, inputs)
+        stages = {
+            "input_quantization": partial(quantize_rows, torch, inputs),
+            "padding": partial(pad_input, torch, quantized),
+            "matmul": operations["int8_matmul"],
+            "output_restore": partial(restore_output, torch, accumulated, scale, weight_scale),
+            "padding_reuse": partial(copy_padded_input, quantized, padded_buffer),
+            "matmul_reuse": partial(torch._int_mm, padded_buffer, weight_transposed, out=output_buffer),
+        }
+        diagnostics = result["stage_diagnostics"] = {
+            "method": "independent batches on prepared intermediate tensors, after general path benchmark",
+            "warmup_per_stage": WARMUP, "iterations_per_round": ITERATIONS, "rounds": ROUNDS,
+            "timing": result["conditions"]["timing"],
+            "stage_paths": {
+                "input_quantization": "BF16 to FP32, dynamic row scale and INT8 conversion",
+                "padding": "prepared INT8 input to newly allocated zero-padded M=32 tensor",
+                "matmul": "prepared padded input and transposed weight, _int_mm with INT32 output allocation",
+                "output_restore": "prepared INT32 output first row, FP32 scaling, BF16 conversion",
+                "padding_reuse": "copy prepared INT8 row into pre-zeroed input buffer",
+                "matmul_reuse": "prepared input and weight, _int_mm.out with preallocated INT32 output",
+            },
+            "limitations": "독립 묶음의 시간은 실제 연결된 전체 경로의 가산 가능한 분해값이 아니다.",
+        }
+        result["stage"] = "단계별 독립 묶음 측정"
+        diagnostics["median_ms_per_call"] = measure_paths(torch, device, stages, diagnostics, "batches")
+        result["stage"] = "단계별 독립 측정 완료"
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--diagnose-costs", action="store_true", help="단계별 비용 및 고정 버퍼 재사용 비교")
+    args = parser.parse_args()
     project_path(RESULT_DIR).mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=RESULT_DIR)) / "result.json"
     result = {
@@ -180,6 +283,7 @@ def main():
             "timing": "perf_counter_ns with CUDA synchronization before and after each batch",
             "weight_quantization_timed": False, "profiler_enabled": False,
             "tunable_op_enabled": False,
+            "cost_diagnostics_enabled": args.diagnose_costs,
         },
         "timing_paths": {
             "bf16": "M=1 BF16 Linear",
@@ -215,9 +319,12 @@ def main():
         if not result["native_bf16"]:
             raise RuntimeError("네이티브 BF16 지원이 필요합니다.")
         with torch.inference_mode():
-            experiment(torch, device, result)
+            experiment(torch, device, result, args.diagnose_costs)
         result.update({"status": "COMPLETED", "stage": "완료"})
         print(json.dumps(result["timing_summary"], indent=2), flush=True)
+        if args.diagnose_costs:
+            print(json.dumps({"stage_diagnostics_ms_per_call": result["stage_diagnostics"]["median_ms_per_call"]},
+                             indent=2), flush=True)
     except (Exception, KeyboardInterrupt) as error:
         result.update({"error_type": type(error).__name__, "error": str(error)})
         raise

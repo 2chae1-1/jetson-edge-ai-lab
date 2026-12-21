@@ -1,6 +1,6 @@
 # Lab 06. VLM Optimization
 
-**상태 · In Progress (06-F 측정·분석 완료, 06-G INT8 탐색 기록 및 재현 구현, GPU 재검증 대기)**
+**상태 · In Progress (06-F 측정·분석 완료, 06-G INT8 GPU 재현 측정·분석 완료, 전체 경로 비용 진단 GPU 실행 대기)**
 
 [Lab 05](../lab-05-vlm-deployment/README.md)의 VLM 기준선에 최적화를 적용하고, Jetson Orin Nano Super에서 메모리·지연 시간·답변 품질의 변화를 비교한다. 적용 범위는 선정 모델과 Runtime의 연산 지원에 따라 결정한다.
 
@@ -14,7 +14,7 @@
 | 06-F | Comparative Benchmark | 같은 이미지, 질문, 생성 조건에서 기준선과 최적화 구성을 반복 측정 |
 | 06-G | INT8 단일 Linear | W8A8 CUDA 적용 가능성과 행렬곱·전체 경로 지연 시간 검증 |
 
-06-F의 전체 `down_proj` INT4 비교 측정과 분석을 완료했다. 06-B의 INT4 가중치 적용 가능성은 해당 28개 Linear에서 확인했다. 06-G에서는 사용자 제공 W8A8 탐색 측정을 기록하고 재현 스크립트를 구현했다. 해당 INT8 전체 경로에서 지연 개선이 관측되지 않아 전체 모델 적용은 보류한다. 신규 GPU 재검증, FP16, 실제 모델의 INT8 및 활성값 양자화, 정량적 답변 품질 비교, Vision Token Compression, KV Cache 길이별 분석, TensorRT 변환·실행 검증이 남아 Lab 06 전체는 진행 중이다.
+06-F의 전체 `down_proj` INT4 비교 측정과 분석을 완료했다. 06-B의 INT4 가중치 적용 가능성은 해당 28개 Linear에서 확인했다. 06-G에서는 합성 단일 레이어 W8A8의 GPU 재현 측정과 수치 검증을 완료했다. INT8 전체 경로 지연이 BF16보다 길어 전체 모델 적용을 보류하고 단계별 비용과 고정 버퍼 재사용 효과를 진단한다. 비용 진단 GPU 측정, FP16, 실제 모델의 INT8 및 활성값 양자화, 정량적 답변 품질 비교, Vision Token Compression, KV Cache 길이별 분석, TensorRT 변환·실행 검증이 남아 Lab 06 전체는 진행 중이다.
 
 ## π₀.₅ Lightweighting 경험과 연결
 
@@ -139,7 +139,7 @@ INT4 교체 직전·직후 Allocated는 **4059.46 → 3565.96 MiB**로 감소했
 
 ## Lab 06-G. 단일 down_proj INT8 적용 가능성 및 속도 탐색
 
-**상태 · 사용자 제공 탐색 측정 기록 완료, 재현 코드 작성 및 사전 검증 완료, 신규 GPU 실행 대기 (2026-12-20)**
+**상태 · 탐색 및 GPU 재현 측정·분석 완료, 전체 경로 비용 진단 구현 및 GPU 실행 대기 (2026-12-20 현지 시간)**
 
 ### 실험 목적 및 배경
 
@@ -188,6 +188,36 @@ cd /home/linux/jetson-edge-ai-lab
 
 시도마다 `results/vlm/int8_linear_check/run-*/result.json`에 실행 명령, 시간, Python·PyTorch·CUDA 버전, GPU·compute capability·native BF16, 조건, 검증 상태, 경로별 묶음 시간과 중앙값·속도비, 수치 오차를 기록한다. 실패 시에도 실패 단계와 예외를 저장한다. 실험은 CUDA 접근을 요구하며 CPU 참조는 정수 출력의 수치 검사에만 사용한다. 신규 실행 결과 디렉터리는 기존 INT4 및 사용자 탐색 결과와 구분된다.
 
+### 실제 GPU 재현 측정 결과
+
+일반 SSH에서 위 명령을 실행한 [원본 result.json](../../../results/vlm/int8_linear_check/run-jjtjgxvw/result.json)을 검토했다. 실행 시작은 2026-12-21 00:44:24 UTC(현지 2026-12-20 19:44:24 EST), 종료는 00:44:27 UTC였고 `status=COMPLETED`, `stage=완료`, `int8_cuda_execution_success=true`로 기록됐다. Python 3.10.12, PyTorch 2.8.0(Git 버전 `3a67bf9c620e8958a1677e68779be08eb34dafa3`), CUDA 12.6 빌드, Linux 5.15.148-tegra/aarch64 환경에서 `cuda_available=true`, GPU `Orin`, compute capability 8.7, `native_bf16=true`였다. `allow_bf16_reduced_precision_reduction=true`도 기록됐다.
+
+- CUDA 입력·가중치·scale과 각 출력의 dtype, 형상, 장치 및 저장 크기가 구현 조건과 일치했다. INT8 가중치는 12 MiB, BF16 가중치는 24 MiB이며 가중치 scale은 8 KiB이다. 전치 가중치는 원래 INT8 가중치의 비연속 view(stride `[1, 6144]`)다.
+- M=1 직접 `_int_mm`은 `self.size(0) needs to be greater than 16, but got 1`로 실패했고 `expected_m_limit=true`가 기록됐다. M=32의 INT32 출력 `[32, 2048]`은 `cuda:0`에 있으며 CPU INT32 참조와 첫 행이 정확히 일치했다. 입력·출력의 나머지 31행은 모두 0이었다.
+- BF16 기준 및 INT8 전체 경로의 복원 출력은 각각 `[1, 2048]` BF16 CUDA Tensor였다. `full_matches_int32_restore=true`, `all_finite=true`이며 실행 수준의 `error_type`, `error` 키는 없다. M=1 제한은 예상한 탐색 오류로 기록됐다.
+
+| 수치 오차 (BF16 기준 대비 INT8 복원) | 관측값 |
+| --- | ---: |
+| MAE | 0.7913979887962341 |
+| RMSE | 1.0148070178112965 |
+| 최대 절대 오차 | 4.0 |
+| relative L2 error | 0.01265832010667811 (약 1.266%) |
+| 기준 출력 L2 norm | 3628.042484463299 |
+
+`RMSE × √2048 / reference_l2_norm`으로 relative L2 error를 재계산한 값이 원본과 일치한다. MAE와 최대 절대 오차의 관계도 `MAE ≤ RMSE ≤ max_abs_error`를 만족한다. 원본에는 개별 출력의 원소 값이 저장되지 않아 오차 지표 자체의 독립 재계산에는 원래 Tensor를 재생성해야 한다.
+
+조건은 CUDA seed 42, 표준정규 BF16 합성 입력·가중치, bias 없음, 대칭 W8A8, INT8 범위 [-127, 127], FP32 scale·INT32 누산이다. 각 경로 Warm-up 20회, 라운드당 100회, 총 3라운드 및 정방향·역방향·정방향 순서가 구현과 일치했다. 가중치 양자화는 측정 전 준비됐고 Profiler와 TunableOp는 비활성화됐다. 다음은 묶음 전후의 CUDA 동기화와 `perf_counter_ns`를 사용한 호출당 **묶음 평균**의 라운드별 값 및 세 평균의 중앙값이다.
+
+| 경로 (ms/호출) | 1라운드 | 2라운드 | 3라운드 | 중앙값 |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 Linear (M=1) | 0.56041394 | 0.41851152 | 0.42168472 | 0.42168472 |
+| INT8 행렬곱 단독 (M=32) | 0.21705340 | 0.29057394 | 0.21444533 | 0.21705340 |
+| INT8 전체 경로 | 0.85221959 | 0.78450014 | 0.88496440 | 0.85221959 |
+
+원본의 9개 `elapsed_ms`를 100으로 나눈 호출당 평균, 각 경로의 중앙값 및 두 속도비를 재계산해 저장된 수치와 대조했다. BF16/INT8 행렬곱 단독은 **1.942769475161412배**, BF16/INT8 전체 경로는 **0.4948075882648978배**이고 INT8 전체 경로 시간은 BF16의 약 **2.021배**였다. 행렬곱 단독에는 출력 INT32 Tensor 할당 및 Python/PyTorch 호출 비용이 포함될 수 있다. 전체 경로와 단독 행렬곱 중앙값의 차이는 0.63516619 ms(전체 경로 중앙값의 약 74.5%)이며 서로 다른 묶음의 차이다. 입력 양자화·패딩·복원의 개별 비용이나 정확한 비중은 추가 진단이 필요하다.
+
+BF16 1라운드와 INT8 행렬곱 2라운드의 시간이 다른 두 라운드보다 길었다. 전력 모드·클럭·온도와 커널별 시간은 기록되지 않아 변동 원인 및 Tensor Core 사용 여부는 미확인이다. 합성 레이어에서 확인한 CUDA 실행·정수 정확성과 속도비는 실제 모델의 품질 또는 Decode 처리량을 확정하는 근거로 사용하지 않는다.
+
 ### 기존 환경에서 가능한 대안 검토
 
 설치된 PyTorch의 `torch._C._dispatch_has_kernel_for_dispatch_key`와 `torchgen/packaged/ATen/native/native_functions.yaml`, `torch/_meta_registrations.py` 및 CUDA·TensorRT 헤더를 조회했다. `_int_mm`과 `_int_mm.out`은 CPU/CUDA 직접 커널이 등록되어 있고 `_weight_int8pack_mm`은 CPU 커널만 등록되어 있다. `_scaled_mm`에는 CUDA 커널이 등록되어 있으나 Meta 구현에서 입력 dtype을 FP8 또는 FP4로 제한한다. 이 환경의 확인 결과에 따른 후보는 다음과 같다.
@@ -201,12 +231,42 @@ cd /home/linux/jetson-edge-ai-lab
 | TorchAO / bitsandbytes / `torch.compile` | `.venv-vlm`에서 `torchao`, `bitsandbytes`, `triton`을 찾지 못했다. `torch.compile` API는 존재하고 로컬 `torch/utils/_triton.py`는 Triton import로 패키지 유무를 확인한다. TorchAO 양자화 및 Triton 기반 Inductor GPU 융합을 현재 설치 상태에서 검증하기 어려우며 별도 설치·호환성 확인이 필요하다. [TorchAO GPU 양자화 튜토리얼](https://docs.pytorch.org/tutorials/unstable/gpu_quantization_torchao_tutorial.html) · [PyTorch Compiler 문서](https://docs.pytorch.org/docs/stable/torch.compiler.html) |
 | TensorRT INT8 | 시스템에서 TensorRT 10.3.0 헤더, `libnvinfer.so.10`, `trtexec`를 확인했다. `.venv-vlm`에는 `tensorrt`, `torch_tensorrt`, `onnx` 모듈이 없다. 기존 C++ API는 후보이며 설치된 `NvInfer.h`의 Q/DQ scale은 빌드 시점 상수 조건을 가진다. 현재 입력별 동적 scale W8A8과 동일한 경로를 구현하려면 별도 설계가 필요하다. INT8 단일 레이어 엔진 생성, GPU 실행 및 정확도·속도는 미검증이다. [TensorRT 10.3 개발자 가이드](https://docs.nvidia.com/deeplearning/tensorrt/archives/tensorrt-1030/pdf/TensorRT-Developer-Guide.pdf) |
 
-### 사전 검증 및 다음 판단
+### 실행 환경 차이 및 판단
 
 - VLM Python 파일의 구문 검사, 신규 CLI 도움말, 합성 소형 CPU Tensor의 대칭 양자화·영벡터·zero padding·정수 누산과 BF16 복원 산술, 사용자 제공 JSON의 중앙값·속도비 재계산을 확인했다.
-- 현재 Codex 실행 환경에서 CUDA 초기화 시 `NvRmMemInitNvmap failed`와 CUDA unknown error가 발생했다. `torch.cuda.is_available()`은 `False`였으며 신규 스크립트의 환경 확인 실패와 오류 JSON 생성은 확인했다. [실패 기록](../../../results/vlm/int8_linear_check/run-yurtsetw/result.json)에는 GPU 시간이나 수치 오차가 없다. 일반 SSH 실행으로 CUDA 장치·정수 참조 검증·경로별 시간 및 오차를 확인해야 한다.
-- 사용자 제공 탐색에서는 INT8 전체 경로의 중앙값이 BF16보다 길었다. 전체 모델의 `down_proj` 28개를 INT8로 교체하는 작업은 진행하지 않는다. 신규 행렬곱 단독·전체 경로 측정으로 패딩된 정수 연산 자체와 부가 처리 비용을 파악한 후 후보의 단일 레이어 적용 여부를 판단한다.
-- 행렬곱 단독 시간부터 BF16 Linear와 비슷하거나 길다면 작은 M에 맞는 패딩 크기·cuBLAS 직접 호출·CUDA 커널을 우선 검토한다. 행렬곱 단독에서는 시간 여유가 있으나 전체 경로에서 지연이 증가한다면 버퍼 재사용 및 양자화·복원 연산의 호출 비용 감소를 우선 검토한다. 추가 최적화의 효과는 동일 조건 전체 경로의 재측정으로 판단한다.
+- 이전 Codex 실행 환경에서 CUDA 초기화 시 `NvRmMemInitNvmap failed`와 CUDA unknown error가 발생했다. `torch.cuda.is_available()`은 `False`였으며 신규 스크립트의 환경 확인 실패와 오류 JSON 생성은 확인했다. [실패 기록](../../../results/vlm/int8_linear_check/run-yurtsetw/result.json)에는 GPU 시간이나 수치 오차가 없다. 일반 SSH 재현 실행으로 CUDA 장치·정수 참조 검증·경로별 시간 및 오차를 확인했다.
+- 일반 SSH 탐색 및 재현 측정에서 INT8 전체 경로 지연이 BF16보다 길었다. 행렬곱 단독에 상대적인 시간 여유가 관측됐으므로 버퍼 재사용 및 동적 양자화·출력 복원의 비용을 우선 진단한다. 전체 모델의 `down_proj` 28개 INT8 교체는 보류한다.
 - 합성 입력의 상대 오차와 속도로 실제 모델 Decode 처리량이나 답변 품질을 추정할 수 없다. 실제 가중치·활성값에서의 오차, 시간, 품질 및 Tensor Core 사용은 미확인이다. 반복 입력에 따른 캐시·온도·클럭의 영향과 비공개 PyTorch 연산의 버전별 제약도 남아 있다. 추가 의존성 설치, 시스템 설정 변경 없이 이번 검토를 수행했다.
+
+### 후속 실험. INT8 전체 경로 비용 진단 및 버퍼 재사용
+
+기존 합성 레이어 형상, 가중치·활성값 정밀도 및 양자화 설정을 유지하고 `--diagnose-costs` 옵션으로 네 단계의 비용을 진단한다. 기존 양자화, 패딩, 복원 연산을 공유하며 동일 실행에서 고정 버퍼 재사용 구성도 측정한다. Python 호출 구조와 측정 순서가 소폭 변경되므로 새 실행 내부의 비교를 우선 사용한다.
+
+| 진단 단계 | 측정 경계 | 개선 후보 |
+| --- | --- | --- |
+| `input_quantization` | BF16 → FP32, 절댓값 최대 감소 연산, 동적 scale, 나눗셈·반올림·clamp·INT8 변환 | FP32 임시 Tensor 및 연산 호출 감소, 향후 커널 융합 검토 |
+| `padding` | 준비된 INT8 첫 행으로 M=32 패딩 Tensor 생성 | `padding_reuse`에서 한 번 0으로 초기화한 버퍼의 첫 행만 매 호출 복사 |
+| `matmul` | 준비된 입력·가중치 `_int_mm` 및 INT32 출력 할당 | `matmul_reuse`에서 `_int_mm.out`으로 고정 INT32 출력 재사용, 향후 패딩 크기 조정 검토 |
+| `output_restore` | 준비된 INT32 결과의 첫 행 선택, FP32 변환·두 scale 곱셈, BF16 변환 | FP32 임시 Tensor·scale 곱셈 호출 감소 및 향후 복원 융합 검토 |
+
+기존 설치의 PyTorch native 함수 정의에서 `_int_mm.out`의 CPU/CUDA 커널 선언을 확인했다. 재사용할 입력 INT8 버퍼 크기는 192 KiB(`[32, 6144]`), INT32 출력 버퍼는 256 KiB(`[32, 2048]`)로 합계 448 KiB이다. 버퍼 초기화·할당은 Warm-up 전에 수행한다. 매 호출 입력 양자화와 scale 계산, 첫 행 복사, 행렬곱 및 BF16 복원은 유지한다. 고정 형상과 순차 실행을 전제로 원래 입력, 영벡터, 부호 및 크기를 바꾼 입력, 원래 입력 순서로 기존 패딩·INT32 출력·BF16 복원값과 일치하는지 비교하고 두 버퍼 주소가 유지되는지 검사한다. 다른 행 수나 여러 Stream에서 같은 버퍼를 동시에 사용할 경우에는 별도 상태 관리가 필요하다.
+
+측정은 다음 두 구간으로 진행한다.
+
+1. 일반 벤치마크는 기존 `bf16`, `int8_matmul`, `int8_full` 및 신규 `int8_full_reuse`를 경로별 Warm-up 20회, 라운드당 100회, 총 3라운드(정방향·역방향·정방향)로 측정한다. 전체 경로 호출 내부에 단계별 동기화나 타이머를 삽입하지 않는다. `timing_batches`, `timing_summary`에 원본 묶음 시간, 중앙값, 기존 전체 경로 대비 재사용 속도비 및 BF16 대비 재사용 속도비를 기록한다.
+2. 단계별 진단은 일반 벤치마크 이후 준비된 중간 Tensor를 사용해 여섯 단계(기존 네 단계와 재사용 패딩·행렬곱)를 독립 묶음으로 측정한다. 단계별 Warm-up 20회, 라운드당 100회, 총 3라운드(정방향·역방향·정방향)를 실행하고 `stage_diagnostics.batches`, `stage_diagnostics.median_ms_per_call`에 기록한다. 두 측정 모두 묶음 전후 CUDA 동기화 및 `perf_counter_ns`를 사용한다. 독립 단계 호출에는 Python 및 할당 비용이 포함될 수 있고, 중간 Tensor 재사용과 캐시·연산 제출 방식이 실제 연속 경로와 다르므로 단계별 시간의 합을 전체 경로 지연이나 정확한 비중으로 해석할 수 없다.
+
+일반 SSH 터미널의 프로젝트 루트에서 실행한다.
+
+```bash
+cd /home/linux/jetson-edge-ai-lab
+./.venv-vlm/bin/python -B src/vlm/int8_linear_check.py --diagnose-costs
+```
+
+결과는 새 `results/vlm/int8_linear_check/run-*/result.json`에 생성되며 `buffer_reuse.checks`에서 재사용 검증 결과를 확인한다. 기존 탐색·실패·성공 JSON은 보존한다. 일반 경로의 `int8_full`과 `int8_full_reuse` 중앙값을 비교해 개선 효과를 판단하고, 단계별 진단값으로 비용이 큰 연산과 재사용 효과를 살펴본다. CUDA Graph, 더 작은 M 패딩, 커널 융합 및 직접 cuBLAS 호출은 해당 결과를 확인한 후 후속 후보로 검토한다.
+
+사전 검증에서 기존 `.venv-vlm`의 PyTorch 2.8.0을 사용해 `_int_mm.out`의 CUDA 디스패치 등록을 확인했다. CPU 소형 합성 Tensor(N=16, K=32, M=1/32)의 기존 및 신규 경로에서 INT32 결과·BF16 복원 일치, 네 입력의 버퍼 재사용 검증, 라운드 순서와 일반·단계별 결과 구조를 검사했다. CPU 검사는 CUDA 동기화 호출을 대체하고 반복 횟수를 축소해 실행했으며 성능 결과로 기록하지 않았다. CLI 도움말도 확인했다.
+
+GPU에서 재사용 경로의 실행 지원, 수치 일치 및 단계별·전체 경로 지연은 일반 SSH 신규 실행 후 확인한다. 고정 버퍼는 추가 상주 메모리를 사용하고, 동적 양자화와 복원의 임시 Tensor 및 커널 제출 비용은 남아 있다. 전력 모드·클럭·온도를 제어하지 않으므로 순서와 반복 측정에 따라 변동할 수 있다.
 
 [Lab 목차](../README.md)
