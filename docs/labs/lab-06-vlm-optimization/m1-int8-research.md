@@ -1,12 +1,12 @@
 # Jetson Orin의 M=1 무패딩 INT8 Linear 조사 및 실험 설계
 
-**상태 · 최초 조사 및 실험 설계 완료 (2026-12-20 현지 시간), 후속 06-H GPU 정수 검증·행렬곱 비교 및 Nsight Compute 보고서 분석 완료**
+**상태 · INT8 탐색 완료 (2026-12-20 현지 시간). 최초 조사·실험 설계, 06-H 무패딩 M=1 GPU 실행·정수 정확성·행렬곱 성능 비교·커널 추적 완료**
 
 ## 실험 목적 및 배경
 
 [Lab 06-G](README.md#lab-06-g-단일-down_proj-int8-적용-가능성-및-속도-탐색)의 합성 단일 `down_proj` 실험은 완료됐다. 비용 진단의 일반 경로 중앙값은 BF16 0.40684003 ms, INT8 행렬곱 단독 0.21226992 ms, INT8 전체 0.91655017 ms, INT8 버퍼 재사용 전체 0.74717085 ms였다. 버퍼 재사용 후에도 BF16의 약 1.84배 시간이 걸렸다. 독립 진단의 입력 양자화 중앙값은 0.44007032 ms로 여섯 단계 중 가장 컸다. 이 수치는 서로 독립적인 묶음 측정이며 CUDA 커널 자체 시간이나 전체 경로의 가산 가능한 기여율을 의미하지 않는다. [비용 진단 원본](../../../results/vlm/int8_linear_check/run-iczn3m4b/result.json)
 
-새 조사의 대상은 Decode의 활성값 `x[1, 6144]`, 가중치 `W[2048, 6144]`, 출력 `y[1, 2048]`을 실제 논리 행 수 1로 처리하는 INT8 경로다. W8A8에서 정수 행렬곱 적용 가능성과 동적 양자화·복원을 포함한 지연 시간을 확인하는 실험을 설계한다. INT8 weight-only는 활성값의 동적 양자화가 필요 없는 별도 비교 후보로 다룬다. 기존 06-G의 완료 상태와 원본 결과는 유지한다.
+최초 조사의 대상은 Decode의 활성값 `x[1, 6144]`, 가중치 `W[2048, 6144]`, 출력 `y[1, 2048]`을 실제 논리 행 수 1로 처리하는 INT8 경로다. W8A8에서 정수 행렬곱 적용 가능성과 동적 양자화·복원을 포함한 지연 시간을 확인하는 실험을 설계했다. INT8 weight-only는 활성값의 동적 양자화가 필요 없는 별도 비교 후보로 다뤘다. 아래 최초 조사 및 설계는 당시 검토한 후보와 실험 계획의 기록이다. 실제 실행한 범위와 최종 판단은 후속 검증 및 Nsight Compute 분석에 정리했다.
 
 ## 1. 설치 환경 확인
 
@@ -159,9 +159,9 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 
 ## 5. 추천 및 단일 레이어 실험 설계
 
-**첫 후보는 `cublasGemmEx`의 INT8/INT32 TN layout을 직접 검증하고, `cublasLtMatmul`로 같은 논리 형상을 비교하는 W8A8이다.** 기존 도구로 구현 가능하며, 기존 06-G와 같은 양자화 수학을 유지한 상태에서 패딩 제거의 효과를 비교할 수 있다. 후보 B는 BLAS가 `n=1` 실행을 지원하지 않거나 출력 복원 융합을 비교할 때 사용할 수 있는 실제 M=1 GEMV 설계다. 후보 C는 활성값 양자화 비용에 민감한 조건에서 독립적으로 비교할 W8A16 후보다.
+**최초 조사에서 추천한 첫 후보는 `cublasGemmEx`의 INT8/INT32 TN layout을 직접 검증하고, `cublasLtMatmul`로 같은 논리 형상을 비교하는 W8A8이었다.** 기존 도구로 구현 가능하며, 기존 06-G와 같은 양자화 수학을 유지한 상태에서 패딩 제거의 효과를 비교할 수 있다. 후보 B는 BLAS가 `n=1` 실행을 지원하지 않거나 출력 복원 융합을 비교할 때 사용할 수 있는 실제 M=1 GEMV 설계다. 후보 C는 활성값 양자화 비용에 민감한 조건에서 독립적으로 비교할 W8A16 후보다.
 
-| 실험 순서 | 확인 목표 | 추가 의존성 · 구현 난이도 |
+| 당시 계획한 실험 순서 | 확인 목표 | 추가 의존성 · 구현 난이도 |
 | --- | --- | --- |
 | 1. `cublasGemmEx` | 준비된 INT8 입력과 가중치로 `n=1` 정수 연산·정확성 확인 | 없음, Python `ctypes` 또는 CUDA C ABI · 낮음~중간 |
 | 2. `cublasLtMatmul` | 같은 형상의 실행 가능한 heuristic 알고리즘·workspace·속도 확인 | 없음, 기존 CUDA 헤더 · 중간 |
@@ -169,7 +169,7 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 | 4. `__dp4a` GEMV | 패딩 없는 정수 내적 및 복원 융합 비교 | 없음, CUDA C++ · 중간~높음 |
 | 5. W8A16 GEMV | INT8 가중치와 BF16 활성값에서 부동소수점 누산 경로 비교 | 없음, CUDA C++ · 중간~높음 |
 
-`torch.utils.cpp_extension.load()`는 현재 Ninja가 없어 그대로 사용하기 어렵다. 향후 구현 승인 후, 첫 탐색은 `ctypes`를 사용하고 CUDA 커널이 필요한 경우 프로젝트 `build/`에 `nvcc -O3 -arch=sm_87 --shared -Xcompiler -fPIC`로 C ABI 공유 라이브러리를 생성하는 방법을 권장한다. 라이브러리에서는 CUDA Stream 및 원본 Tensor 주소를 전달받고 커널과 cuBLAS의 실행·오류를 호출자에게 반환한다. 라이브러리·빌드 산출물·결과 파일은 프로젝트 내부에 둔다. 해당 명령은 빌드 옵션의 설계이며 이번에는 소스 작성, 컴파일, 실행을 수행하지 않았다.
+`torch.utils.cpp_extension.load()`는 현재 Ninja가 없어 그대로 사용하기 어렵다. 최초 구현 설계에서는 `ctypes`를 사용하고 CUDA 커널이 필요한 경우 프로젝트 `build/`에 `nvcc -O3 -arch=sm_87 --shared -Xcompiler -fPIC`로 C ABI 공유 라이브러리를 생성하는 방법을 권장한다. 라이브러리에서는 CUDA Stream 및 원본 Tensor 주소를 전달받고 커널과 cuBLAS의 실행·오류를 호출자에게 반환한다. 라이브러리·빌드 산출물·결과 파일은 프로젝트 내부에 둔다. 해당 명령은 당시 빌드 옵션의 설계이며 전용 CUDA 커널은 구현·컴파일·실행하지 않았다. 이후 `cublasGemmEx` 직접 호출은 `ctypes`로 구현해 검증했다.
 
 ### 정확성 및 실행 검증
 
@@ -198,15 +198,15 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 - **미확인** — `n=1`의 실제 cuBLAS·cuBLASLt 실행 및 heuristic, Tensor Core 사용, 전용 GEMV 컴파일 및 GPU 정확성, 새 입력과 scale 처리, CUDA Graph capture 지원, 모든 후보의 전체 지연·메모리·실제 모델 품질이다. 이번 조사에서 새 GPU 벤치마크를 생성하지 않았다.
 - **잠재적 위험** — 정렬·stride·전치 오류, Stream 및 버퍼 수명·동시 이용 문제, cuBLAS workspace 및 allocator 외부 메모리, FP32 반올림과 BF16 변환 차이, GPU 캐시·클럭·온도 변동 및 구현 버전별 지원 제약이다. 외부 패키지 설치, 시스템 변경, 전체 모델 교체는 수행하지 않았다.
 
-## 후속 검증 진행 상황 (2026-12-20 현지 시간)
+## 후속 검증 진행 상황 (2026-12-20 현지 시간, 완료)
 
-Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Orin에서 검증했다. 두 형상·두 Stream·여섯 입력의 24개 CPU INT32 비교와 36개 cuBLAS API 호출이 모두 성공했다. BF16 Linear, M=32 패딩 INT8, M=1 무패딩 INT8의 행렬곱 비교도 일반 SSH GPU에서 완료했다. 측정 전후 INT32 정확 일치 및 BF16 허용 오차 검증을 통과했다. 호스트 포함 및 CUDA Event 중앙값에서 모두 M1이 M32보다 약 2.04배 오래 걸렸다. 위 조사 당시 미확인 항목 중 해당 정수 실행, Stream 검증 및 준비된 행렬곱 단독 시간 비교를 완료했다. 후속 Nsight Compute 수집으로 두 INT8 경로의 실제 커널과 launch 구성을 확인했다. 전체 W8A8 경로, 다른 후보 및 실제 모델 적용은 후속 범위다. [Lab 06-H 실제 결과 및 측정 설계](README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증) · [Nsight Compute 분석](#06-h-nsight-compute-실제-실행-경로-분석)
+Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Orin에서 검증했다. 두 형상·두 Stream·여섯 입력의 24개 CPU INT32 비교와 36개 cuBLAS API 호출이 모두 성공했다. BF16 Linear, M=32 패딩 INT8, M=1 무패딩 INT8의 행렬곱 비교도 일반 SSH GPU에서 완료했다. 측정 전후 INT32 정확 일치 및 BF16 허용 오차 검증을 통과했다. 같은 일반 벤치마크 실행의 호스트 포함 중앙값은 BF16 0.33032222 ms, INT8 M32 0.182468215 ms, INT8 M1 0.37279644 ms였다. 호스트 포함 및 CUDA Event 중앙값에서 모두 M1이 M32보다 약 2.04배 오래 걸렸다. 위 조사 당시 미확인 항목 중 해당 정수 실행, Stream 검증 및 준비된 행렬곱 단독 시간 비교를 완료했다. 후속 Nsight Compute 수집으로 두 INT8 경로의 실제 커널과 launch 구성을 확인했다. 두 INT8 경로는 서로 다른 커널을 실행했고 M1의 단일 커널 진단 시간도 더 길었다. Tensor Core 사용 여부와 내부 병목의 인과관계는 미확인이다. 무패딩 M=1 전체 W8A8 경로, 다른 후보 및 실제 모델 적용은 미검증 항목으로 남겼다. [Lab 06-H 실제 결과 및 측정 설계](README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증) · [Nsight Compute 분석](#06-h-nsight-compute-실제-실행-경로-분석)
 
 ## 06-H INT8 실행 경로 조사 및 명령 준비
 
-**상태 · 소스 및 설치 환경 조사, 프로파일링 명령 준비 및 기존 보고서 분석 완료 (2026-12-20 현지 시간 수집)**
+**상태 · 소스 및 설치 환경 조사, 프로파일링 명령 준비·커널 추적 및 기존 보고서 분석 완료 (2026-12-20 현지 시간 수집)**
 
-[성공 벤치마크 원본](../../../results/vlm/int8_m1_gemmex_benchmark/run-pznyj8v7/result.json)에서 M1이 M32보다 호스트 포함 및 CUDA Event 모두 약 2.04배 오래 걸렸다. 동일 입력 코드의 INT32 결과는 정확히 일치했다. 다음 단계의 목적은 두 경로의 라이브러리 호출 및 실제 CUDA 커널을 확인하는 것이다.
+[성공 벤치마크 원본](../../../results/vlm/int8_m1_gemmex_benchmark/run-pznyj8v7/result.json)에서 M1이 M32보다 호스트 포함 및 CUDA Event 모두 약 2.04배 오래 걸렸다. 동일 입력 코드의 INT32 결과는 정확히 일치했다. 이 차이를 조사하기 위해 두 경로의 라이브러리 호출 설정을 소스에서 대조하고 실제 CUDA 커널을 기존 보고서에서 확인했다.
 
 ### API·전치·메모리 배치·알고리즘 설정 대조
 
@@ -231,11 +231,11 @@ Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Or
 | workspace 인자 | CUDA 분기에서 `nullptr, 0` | 별도 workspace 지정 없음, handle의 라이브러리 관리 |
 | Stream / handle | PyTorch 현재 Stream 및 cuBLASLt handle | 별도 재사용 cuBLAS handle에 동일 기본 Stream 연결 |
 
-M32의 전치 view 생성은 측정 전에 끝났고, 가중치 저장소 12 MiB는 M1과 공유한다. 외부 입력·출력 저장 크기는 M32 192 KiB / 256 KiB, M1 6 KiB / 8 KiB이다. 두 경로의 소스상 BLAS 전치와 leading dimension은 동일하다. 실제 내부 workspace 크기, 변환·복사 커널 유무, 선택된 알고리즘과 타일 구성은 추적을 통해 확인해야 한다. 형상 차이와 API 차이가 동시에 존재하므로 각 요인의 인과적 기여를 현재 결과에서 분리할 수 없다.
+M32의 전치 view 생성은 측정 전에 끝났고, 가중치 저장소 12 MiB는 M1과 공유한다. 외부 입력·출력 저장 크기는 M32 192 KiB / 256 KiB, M1 6 KiB / 8 KiB이다. 두 경로의 소스상 BLAS 전치와 leading dimension은 동일하다. 이후 커널 추적에서 수집 범위 내 변환·복사용 독립 커널 결과가 없음을 확인했다. 실제 내부 workspace 크기, 런타임 알고리즘 ID 및 내부 타일 구성은 미확인이다. 형상 차이와 API 차이가 동시에 존재하므로 각 요인의 인과적 기여를 현재 결과에서 분리할 수 없다.
 
 ### 기존 프로파일링 도구 조사 결과
 
-| 도구 | 현재 설치 환경 확인 | 후속 확인 범위 |
+| 도구 | 조사 당시 설치 환경 확인 | 당시 확인 계획 |
 | --- | --- | --- |
 | Nsight Compute | `/usr/local/cuda/bin/ncu`, 버전 2024.3.1.0 (build 34702747), PATH에는 없음 | NVTX 범위의 커널명·launch 수·grid/block·`gpu__time_duration.sum`, 지원 시 추가 INT8 Tensor 명령 카운터 |
 | Nsight Systems / nvprof | PATH에서 미발견, 확인한 CUDA bin 및 NVIDIA 도구 경로에서 nsys 미발견 | 현재 확보된 도구 우선 사용 |
@@ -243,7 +243,7 @@ M32의 전치 view 생성은 측정 전에 끝났고, 가중치 저장소 12 MiB
 | CUPTI | `/usr/local/cuda/lib64/libcupti.so.2024.3.1` 및 CUDA 12.6 CUPTI 패키지 존재 | 실제 activity 수집 가능 여부는 미실행 |
 | tegrastats | `/usr/bin/tegrastats` | 보조적인 GPU·EMC·온도 관측 |
 
-`ncu --version` 및 `--help`의 NVTX, metric, CSV, export/import, cache/clock 옵션을 확인했다. 설치된 Nsight Compute section 파일에 `gpu__time_duration.sum`과 INT8 관련 `sm__inst_executed_pipe_tensor_op_imma` 계열 지표가 있다. 실제 SM 8.7 지원 지표와 수집 권한은 일반 SSH에서 확인해야 한다. [Lab 04 TF32 추적](../../yolo_benchmark.md#tf32-커널-추적)에서 동일 장치의 Nsight Compute 사용 이력이 있다. 현재 `/proc/driver/nvidia/params`에는 `RmProfilingAdminOnly: 1`이 기록돼 있어 일반 사용자 카운터 수집이 제한될 가능성이 있다. 권한 오류가 발생하면 오류 내용을 기록하고 기존 PyTorch Profiler의 activity 추적을 확인한다. 관리자 권한이나 시스템 설정 변경이 필요한 경우 별도 승인이 필요하다.
+`ncu --version` 및 `--help`의 NVTX, metric, CSV, export/import, cache/clock 옵션을 확인했다. 설치된 Nsight Compute section 파일에 `gpu__time_duration.sum`과 INT8 관련 `sm__inst_executed_pipe_tensor_op_imma` 계열 지표가 있다. 이후 일반 사용자 수집은 권한 문제로 실패했으며 관리자 권한으로 수집된 기존 보고서에서 커널명·launch 구성·시간을 확인했다. INT8 Tensor 명령 카운터의 실제 지원·수집 여부는 미확인이다. [Lab 04 TF32 추적](../../yolo_benchmark.md#tf32-커널-추적)에서 동일 장치의 Nsight Compute 사용 이력이 있다. 조사 당시 `/proc/driver/nvidia/params`에는 `RmProfilingAdminOnly: 1`이 기록돼 있었다. 실제 일반 사용자 CUPTI 및 Nsight Compute 권한 오류와 관리자 수집 결과는 아래 분석에 기록했다.
 
 조회에 사용한 명령은 다음과 같다. CUDA 연산이나 프로파일링은 실행하지 않았다.
 
@@ -269,9 +269,9 @@ print(torch._C._dispatch_has_kernel_for_dispatch_key("aten::_int_mm.out", "CUDA"
 PY
 ```
 
-### 일반 SSH 실행 명령 (준비 완료, 실행 전)
+### 일반 SSH 실행 명령 (최초 준비 당시 재현 절차)
 
-아래 명령은 차후 실행 시에만 새 진단 폴더와 임시 Python 실행 파일을 만든다. 기존 벤치마크의 `experiment()`를 재사용해 입력·검증·handle 설정을 동일하게 유지한다. 임시 실행 파일에서 `measure_paths`를 교체하여 기존 일반 타이밍 루프 대신 경로별 Warm-up 이후 선택한 INT8 호출 한 번을 추적한다. 전후 정확성 검증은 기존 코드가 수행하며 진단 결과와 보고서를 `results/vlm/int8_m1_gemmex_profile/`에 보관한다.
+아래 명령은 최초 준비 당시의 재현 절차이며 실행 완료 상태와 실제 수집 조건은 아래 Nsight Compute 분석에 기록했다. 기존 벤치마크의 `experiment()`를 재사용해 입력·검증·handle 설정을 동일하게 유지한다. 임시 실행 파일에서 `measure_paths`를 교체하여 기존 일반 타이밍 루프 대신 경로별 Warm-up 이후 선택한 INT8 호출 한 번을 추적한다. 전후 정확성 검증은 기존 코드가 수행하며 진단 결과와 보고서를 `results/vlm/int8_m1_gemmex_profile/`에 보관한다.
 
 ```bash
 cd /home/linux/jetson-edge-ai-lab
@@ -417,10 +417,10 @@ done
 
 프로파일러 instrumentation, kernel replay 및 로깅이 실행 조건에 영향을 줄 수 있다. 여기서 얻은 개별 커널 시간 및 호스트 제출 시간을 일반 벤치마크 중앙값이나 속도비 계산에 포함하지 않는다. 특히 trace 커널 시간과 Nsight Compute replay 시간을 각각의 진단 값으로 다룬다.
 
-### 프로파일링 명령 준비 당시 검증 결과 및 남은 항목
+### 프로파일링 명령 준비 당시 검증 결과 및 당시 미확인 항목
 
 - **확인 완료** — 원본의 dtype·shape·stride·storage 공유 및 M1 호출 인자, 공개 PyTorch 2.8.0 CUDA 분기의 M32 호출 설정, 설치 도구·라이브러리·프로파일러 모듈 및 옵션을 조회했다.
-- **미확인** — 일반 SSH에서의 실제 로그 인자, 커널 activity 수집과 권한, 알고리즘 ID, 실제 커널 시간, INT8 Tensor Core 실행 및 병목. 위 명령의 Bash 문법과 내장 Python 구문은 검사했으며 GPU 실행은 후속 작업이다.
+- **당시 미확인** — 실제 로그 인자, 커널 activity 수집과 권한, 알고리즘 ID, 실제 커널 시간, INT8 Tensor Core 실행 및 병목. 위 명령의 Bash 문법과 내장 Python 구문을 검사했다. 이후 일반 SSH의 권한 오류 및 Nsight Compute 실제 커널 추적 결과를 아래에 반영했다.
 - **잠재적 위험** — 도구의 카운터 권한, 외부 ctypes 호출 activity 누락, 프로파일러 replay·커널 캐시 영향, 공개 소스와 설치 wheel 간 빌드 차이, GPU 상태 변동.
 
 ## 06-H Nsight Compute 실제 실행 경로 분석
@@ -470,7 +470,7 @@ done
 
 raw CSV의 시간 단위는 `us`이며 각 보고서의 단일 커널에서 avg/min/max/sum이 같은 값이었다. M1/M32 시간비는 이 수집에서 1.68717배이다. [M32 보고서](../../../results/vlm/int8_m1_gemmex_profile/run-21GGam2h/ncu-root-int8_m32.ncu-rep) · [M1 보고서](../../../results/vlm/int8_m1_gemmex_profile/run-21GGam2h/ncu-root-int8_m1.ncu-rep)
 
-기존 일반 벤치마크의 중앙값은 호스트 포함 M32 0.182468215 ms, M1 0.37279644 ms (2.0431배), CUDA Event M32 0.1814551973 ms, M1 0.3711337662 ms (2.0453배)이다. 일반 벤치마크는 100회 묶음의 호출당 평균 6개에서 구한 중앙값이고 위 Nsight Compute 시간은 별도 프로세스의 단일 커널 진단값이다. 양쪽 측정에서 M1의 시간이 더 길게 관측됐다. 프로파일링 시간과 시간비는 일반 벤치마크 통계, 실서비스 지연·속도비 계산에서 제외한다. [기존 벤치마크 기록](README.md#행렬곱-실측-결과)
+기존 일반 벤치마크의 중앙값은 호스트 포함 BF16 0.33032222 ms, M32 0.182468215 ms, M1 0.37279644 ms (M1/M32 2.0431배), CUDA Event M32 0.1814551973 ms, M1 0.3711337662 ms (M1/M32 2.0453배)이다. 일반 벤치마크는 100회 묶음의 호출당 평균 6개에서 구한 중앙값이고 위 Nsight Compute 시간은 별도 프로세스의 단일 커널 진단값이다. 양쪽 측정에서 M1의 시간이 더 길게 관측됐다. 프로파일링 시간과 시간비는 일반 벤치마크 통계, 실서비스 지연·속도비 계산에서 제외한다. [기존 벤치마크 기록](README.md#행렬곱-실측-결과)
 
 ### 기존 호출 설정과 관측된 실행 경로
 
@@ -494,10 +494,16 @@ raw CSV의 시간 단위는 `us`이며 각 보고서의 단일 커널에서 avg/
 
 M32의 이름에 `tensorop`과 `i16832gemm_s8`이 포함되어 Tensor Core용으로 구성된 구현일 가능성을 뒷받침한다. M1의 이름은 small-N 정수 커널을 나타낸다. 수집 명령의 명시적 지표는 `gpu__time_duration.sum`이며, raw CSV에는 시간·장치 속성·launch 정보·이론적 occupancy 등이 있다. 두 보고서 모두 `sm__inst_executed_pipe_tensor_op_imma` 계열, `sm__ops_path_tensor_src_int8` 계열 등 실행된 INT8 Tensor Core 명령·연산 수를 직접 입증하는 카운터가 없다. M1의 `dp4a` 사용을 입증할 명령 실행 지표도 없다. 따라서 현재 수집 지표 기준 Tensor Core 사용 여부는 **M32 미확인, M1 미확인**으로 판정한다.
 
-추가 정보가 필요한 항목은 런타임 API/알고리즘·workspace 기록, INT8 Tensor 명령 실행 수, 실제 occupancy와 SM/연산 파이프라인 처리율, 메모리 계층별 트래픽·대역폭과 warp stall, 실행 중 클럭 상태이다. 현재 보고서의 분석 범위는 커널 단위 시간과 launch 특성이며 위 정보의 추가 수집은 진행하지 않았다.
+추가 정보가 필요한 항목은 런타임 API/알고리즘·workspace 기록, INT8 Tensor 명령 실행 수, 실제 occupancy와 SM/연산 파이프라인 처리율, 메모리 계층별 트래픽·대역폭과 warp stall, 실행 중 클럭 상태이다. 현재 보고서의 분석 범위는 커널 단위 시간과 launch 특성이며 위 항목은 미확인 상태로 탐색을 마무리했다.
 
 ### 검증 결과, 미확인 항목 및 잠재적 위험
 
 - **확인 완료** — 기존 보고서 두 개의 raw/session import, NVTX 범위 및 전체 커널 이름, grid/block, 시간 단위·실측값, launch 지표와 수집 전후 정확성 기록. 두 보고서에 대한 SHA-256 대조로 원본 보존을 확인했다.
 - **미확인** — 런타임 알고리즘 ID·workspace, INT8 Tensor Core 및 `dp4a` 실행 여부, 상세 병목과 지연 차이의 인과관계, 전체 W8A8 및 실제 모델 성능.
 - **잠재적 위험** — 단일 호출 진단값의 대표성, 프로파일러의 계측 영향, 제어되지 않은 클럭·캐시·온도 변동, 다른 API 및 형상의 영향이 혼재한 비교.
+
+### 탐색 완료 및 다음 단계
+
+06-G의 W8A8·32행 패딩 전체 경로는 버퍼 재사용으로 개선됐으나 같은 실행의 BF16보다 느렸다. 06-H의 무패딩 M=1 정수 행렬곱은 24/24 정확성 비교를 통과했고, 같은 일반 벤치마크 실행에서 BF16 및 M32보다 느렸다. 현재 구현의 전체 모델 적용은 보류했다. 두 INT8 경로의 서로 다른 실제 커널을 확인했으며 프로파일링 시간은 별도 진단값으로 기록했다.
+
+이번 결론은 기존 Jetson Orin 환경, 고정 합성 `down_proj` 형상, 선택한 W8A8 구현과 준비된 행렬곱의 측정 조건에 한정한다. INT8 전반 및 모델의 추가 최적화 가능성은 미확인이다. Lab 06 전체는 진행 중이며 다음 단계는 전체 VLM 성능 개선 후보 선정이다. 구체적인 후보는 아직 미선정이다.
