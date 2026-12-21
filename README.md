@@ -22,7 +22,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
-| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F INT4 비교 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 무패딩 M=1 실행·정확성·성능·커널 추적 완료, 06-I 256토큰 상한 Smoke 완료/전체 평가 미실행) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
+| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | 진행 중 — 현재 탐색 종료, 후속 실험 보류 | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
 
@@ -108,16 +108,18 @@ mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼
 
 프로젝트 외부 저장, 대용량 다운로드 및 시스템 변경은 [개발 규칙](AGENTS.md)을 따른다.
 
-## 다음 실험
+## Lab 05·06 실험 현황
 
 [Lab 05 · VLM Deployment](docs/labs/lab-05-vlm-deployment/README.md)에서 VLM 선정, 최초 GPU 추론 및 이미지 질의응답 CLI의 실제 기능 검증을 완료했다. 두 이미지에 대한 세 실행에서 전체 모델의 CUDA 배치, BF16·Vision/Text SDPA, 이미지 토큰 최대 256개·신규 생성 토큰 최대 64개 제한 및 결과 JSON 저장을 확인했다. 세 실행 모두 PASS였으며 응답의 지시 준수와 사실성은 별도로 평가했다. Lab 05-D에서는 고정 모델 설정과 설치된 Transformers 구현의 정적 분석으로 Vision Encoder 24개 레이어, Text Decoder 28개 레이어, 2×2 공간 병합 및 DeepStack 연결 구조를 확인하고 기존 이미지 토큰 실측값과 대조했다. Lab 05-E의 기준 성능 측정을 완료했다. 정량적인 답변 정확도 평가는 미수행 상태다.
 
 Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 비중 약 93.6%와 전처리·GPU 전송의 작은 비중을 확인했다. 후속 진단에서 이미지 처리, Prefill, Decode의 구간별 시간과 CUDA 메모리 비교 목표를 달성해 전체 Lab 05를 완료했다. Vision 내부 세부 연산 비용, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다.
 
-[Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)의 06-F에서는 BF16과 전체 `down_proj` INT4(28개) 구성별 Warm-up 1회 및 측정 3회를 완료했다. 모든 요청은 EOS 없이 64토큰 상한에 도달했다. INT4 교체 직후 CUDA Allocated는 4059.46 → 3565.96 MiB로 **493.50 MiB(약 12.16%) 감소**했다. 평균 요청 시간은 7.186 → 7.289초, TTFT는 0.461 → 0.605초, Decode 시간은 6.724 → 6.682초, Decode 처리량은 9.369 → 9.429 tokens/s였다. 요청 지연 개선은 관찰되지 않았으며 약 0.63%의 Decode 처리량 차이로 가속을 확정할 수 없다. 답변 품질 보존과 내부 병목 원인은 미검증이다. 06-F 측정·분석을 완료했고 다른 최적화 및 품질 비교 목표가 남아 Lab 06 전체는 진행 중이다.
+[Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)의 06-F에서는 BF16과 전체 `down_proj` INT4(28개) 구성별 Warm-up 1회 및 측정 3회를 완료했다. 모든 요청은 EOS 없이 64토큰 상한에 도달했다. INT4 교체 직후 CUDA Allocated는 4059.46 → 3565.96 MiB로 **493.50 MiB(약 12.16%) 감소**했다. 평균 요청 시간은 7.186 → 7.289초, TTFT는 0.461 → 0.605초, Decode 시간은 6.724 → 6.682초, Decode 처리량은 9.369 → 9.429 tokens/s였다. 요청 지연 개선은 관찰되지 않았으며 약 0.63%의 Decode 처리량 차이로 가속을 확정할 수 없다. 답변 품질 보존과 내부 병목 원인은 미검증이다. 06-F 측정·분석을 완료했다.
 
 06-G의 합성 단일 `down_proj` GPU 재현 실험에서 W8A8·32행 패딩 경로의 CPU 정수 참조 일치 및 BF16 복원을 확인했다. 후속 [전체 경로 단계별 비용 및 버퍼 재사용 진단](docs/labs/lab-06-vlm-optimization/README.md#후속-실험-int8-전체-경로-비용-진단-및-버퍼-재사용)에서는 BF16 0.406840 ms, INT8 행렬곱 단독 0.212270 ms, INT8 전체 경로 0.916550 ms, 버퍼 재사용 전체 경로 0.747171 ms의 중앙값을 관측했다. 재사용으로 INT8 전체 경로 지연이 약 **18.48% 감소**했으나 BF16보다 약 **1.84배** 길었다. 네 입력의 버퍼 재사용 수치 검증은 모두 PASS였으며 기존 경로의 relative L2 error는 약 1.266%였다. 독립 진단에서는 입력 양자화의 시간이 가장 길었으며 해당 측정값은 전체 경로의 시간 기여율로 해석할 수 없다. 이 W8A8·32행 패딩 경로의 탐색을 완료했으며 현재 구현의 전체 모델 적용은 보류했다. 다른 전체 W8A8 경로와 실제 모델의 성능·품질은 미검증이다.
 
 06-H에서는 일반 SSH GPU 실행으로 무패딩 M=1 `cublasGemmEx`의 INT32 정확성(24/24 PASS), cuBLAS API 성공(36/36개), 기본·non-default Stream 및 버퍼 재사용 검증을 완료했다. 후속 일반 SSH 행렬곱 속도 비교도 완료했다. 호스트 포함 중앙값은 BF16 0.33032222 ms, INT8 M32 0.182468215 ms, INT8 M1 0.37279644 ms였다. CUDA Event에서도 M1은 M32보다 약 2.04배 오래 걸렸다. 기존 Nsight Compute 보고서에서 M32와 M1이 서로 다른 커널을 실행했고 M1이 더 느렸음을 확인했다. 프로파일링 시간은 일반 벤치마크 통계와 별도의 진단값이다. Tensor Core 사용 여부와 내부 병목의 인과관계는 미확인이다. [06-H 실험](docs/labs/lab-06-vlm-optimization/README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증) · [커널 추적 상세](docs/labs/lab-06-vlm-optimization/m1-int8-research.md#06-h-nsight-compute-실제-실행-경로-분석)
 
-이번 INT8 탐색은 해당 구현과 실험 조건에서의 결과로 마무리했다. INT8 전반과 모델의 추가 최적화 가능성은 미확인이다. Lab 06 전체는 진행 중이며 다음 단계는 [06-I 품질 평가 기반 이미지 토큰 예산 비교](docs/labs/lab-06-vlm-optimization/quality-baseline.md)로 선정했다. 1단계에서는 이미지 토큰 상한 256에서 BF16과 전체 down_proj INT4의 품질 기준선을 준비했다. 평가셋 10개와 실행·채점·집계 구현의 CPU 사전 검증 및 Q01·Q09의 BF16/INT4 GPU Smoke를 완료했다. 두 구성 모두 PASS였으며 전체 10개 항목 GPU 평가와 사람 채점은 미실행 상태다.
+이번 INT8 탐색은 해당 구현과 실험 조건에서의 결과로 마무리했다. 다른 INT8 구현과 추가 최적화 가능성은 미확인이다.
+
+[06-I 품질 평가 기반 이미지 토큰 예산 비교](docs/labs/lab-06-vlm-optimization/quality-baseline.md)의 GPU 비교 실행·결과 분석을 완료했다. 평가셋 10개 CPU 사전 검증과 Q01·Q09의 BF16/INT4 GPU Smoke를 완료한 뒤, 256토큰 상한의 BF16·전체 down_proj INT4 및 BF16 128·64토큰 상한에서 각각 전체 10개 질문이 PASS이고 모든 응답은 EOS로 종료됐다. 256 INT4는 BF16 대비 요청 종료 CUDA Allocated가 493.5 MiB 감소했으며 평균 요청 시간 10.2%, TTFT 55.6% 증가 및 Decode 처리량 2.8% 감소가 관측됐다. BF16 256/128/64의 평균 실제 이미지 토큰은 224.5/117.0/55.8개, 평균 요청 시간은 1.745/1.521/1.192초, TTFT는 0.347/0.276/0.193초, Decode 처리량은 9.588/9.705/9.681 tokens/s였다. 평균 생성 길이는 14.2/12.9/10.6개, 최대 요청 Peak Allocated는 4125.6/4099.9/4087.6 MiB였다. 입력 축소에 따른 TTFT 감소와 생성 길이 감소가 함께 관측됐으며 Decode 연산 가속은 미확정이다. 64에서 OCR Q09의 첫 단어가 달라지고 Q10은 누락된 두 번째 단어를 출력했다. 사람 정답 확정·채점 및 구성별 통제된 반복 측정은 미수행이다. 딥엑스 준비를 위해 현재 탐색을 종료했다. Lab 06 전체 상태는 **진행 중 — 현재 탐색 종료, 후속 실험 보류**다.

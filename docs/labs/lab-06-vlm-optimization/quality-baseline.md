@@ -1,12 +1,14 @@
 # Lab 06-I. 품질 평가 기반 이미지 토큰 예산 비교
 
-**상태 · CPU 사전 검증 및 256토큰 상한 BF16·INT4 GPU 전체 평가(각 10개) 완료 / 사람 정답 확정·채점 및 128·64토큰 상한 GPU 평가 미완료**
+**상태 · GPU 비교 실행·결과 분석 완료 (BF16·INT4 256 및 BF16 128·64토큰 상한) / 사람 정답 확정·채점 및 반복 측정 미수행**
+
+Lab 06 전체 상태는 **진행 중 — 현재 탐색 종료, 후속 실험 보류**다. 딥엑스 준비를 위해 2026-12-21에 기존 결과의 정리까지 마쳤으며, 추가 GPU 실행과 최적화 구현은 보류했다.
 
 ## 실험 목적과 배경
 
 이미지 토큰 상한을 줄이면 Vision Encoder 및 Text Decoder의 Prefill에 들어가는 이미지 특징 수와 KV Cache 길이가 달라질 수 있다. 세부 객체·글자 등의 인식 품질 역시 달라질 수 있다. [Lab 05-D](../lab-05-vlm-deployment/README.md#lab-05-d-모델-구조-분석)의 모델 구조 분석과 [06-F](README.md#lab-06-f-bf16과-전체-down_proj-int4-성능-비교)의 실측을 바탕으로 품질을 평가하면서 이미지 토큰 예산을 비교한다.
 
-이번에는 256토큰 상한에서 BF16, Text Decoder 전체 `mlp.down_proj` 28개 INT4의 품질·지연·자원 기준선을 준비한다. 기존 06-F는 단일 질문에서 모두 64개 생성 상한에 도달했고 답변 품질은 미평가였다. 이번 단계에서는 짧은 답변을 요청하고 생성 상한을 128개로 설정해 EOS 종료 기회를 늘린다. 다음 단계에서 동일 평가 항목과 생성 조건을 유지하며 이미지 토큰 상한 128·64를 별도 비교할 수 있다.
+256토큰 상한에서 BF16, Text Decoder 전체 `mlp.down_proj` 28개 INT4의 품질·지연·자원 기준선을 준비했다. 기존 06-F는 단일 질문에서 모두 64개 생성 상한에 도달했고 답변 품질은 미평가였다. 이번 단계에서는 짧은 답변을 요청하고 생성 상한을 128개로 설정해 EOS 종료 기회를 늘렸다. 이후 동일 평가 항목과 생성 조건으로 BF16 이미지 토큰 상한 128·64를 비교했다.
 
 ## 평가셋 및 정답 확인
 
@@ -54,12 +56,12 @@
 | 모델 | Qwen/Qwen3-VL-2B-Instruct, `89644892e4d85e24eaac8bacfd4f463576704203` |
 | 구성 | BF16 원본 / 전체 28개 `down_proj` 그룹 크기 128, inner K tiles 2 INT4, BF16 활성값 |
 | 추론 | `cuda:0`, BF16, Vision/Text SDPA, 배치 1, KV Cache, 로컬 전용, offload 없음 |
-| 이미지 상한 | 첫 단계 256, 최소 픽셀 64 × (Patch × Merge)² |
+| 이미지 상한 | BF16 256·128·64, INT4 256, 최소 픽셀 min(64, 상한/2) × (Patch × Merge)² |
 | 생성 조건 | 상한 128개, `do_sample=False`, `num_beams=1`, EOS 허용, Seed 42, temperature 1.0, top_p 1.0, top_k 50, TunableOp 비활성화 |
 | 실행 순서 | 구성별 프로세스 1개, Q01 Warm-up 1회, 이후 선택된 항목별 1회 측정 |
 | 수집 | Streamer 기반 시각, PyTorch CUDA Allocator, `/proc` 및 `tegrastats` 200ms 표본 |
 
-[quality_baseline.py](../../../src/vlm/quality_baseline.py)는 기존 [inference.py](../../../src/vlm/inference.py)의 모델 로딩·이미지 입력·EOS 생성, [benchmark.py](../../../src/vlm/benchmark.py)의 요청 지표·자원 수집·집계, [int4_vlm_smoke_test.py](../../../src/vlm/int4_vlm_smoke_test.py)의 대상 검증과 모듈 교체 코드를 호출한다. 공통 함수의 이미지·생성 상한 및 요청 질문을 인자로 전달할 수 있게 확장했다. 기존 호출의 기본값은 이미지 256 및 생성 64로 유지한다. 향후 상한 64에서는 작은 이미지의 확대 시 반올림으로 상한을 초과하는 경우를 줄이도록 최소 픽셀에 32토큰을 적용한다. 각 요청은 실제 이미지 placeholder 개수와 Grid 계산값을 대조하고 상한을 검사한다.
+[quality_baseline.py](../../../src/vlm/quality_baseline.py)는 기존 [inference.py](../../../src/vlm/inference.py)의 모델 로딩·이미지 입력·EOS 생성, [benchmark.py](../../../src/vlm/benchmark.py)의 요청 지표·자원 수집·집계, [int4_vlm_smoke_test.py](../../../src/vlm/int4_vlm_smoke_test.py)의 대상 검증과 모듈 교체 코드를 호출한다. 공통 함수의 이미지·생성 상한 및 요청 질문을 인자로 전달할 수 있게 확장했다. 기존 호출의 기본값은 이미지 256 및 생성 64로 유지한다. 상한 64에서는 작은 이미지의 확대 시 반올림으로 상한을 초과하는 경우를 줄이도록 최소 픽셀에 32토큰을 적용했다. 각 요청은 실제 이미지 placeholder 개수와 Grid 계산값을 대조하고 상한을 검사한다.
 
 모델 리비전, 의존성 버전, 명령, 생성 조건 및 교체 대상 검증 기록과 요청별 SHA-256·질문·원본 크기·실제 이미지/전체 입력 토큰 수를 저장한다. 요청 시작은 이미 로딩한 RGB 이미지의 전처리 시점이고 종료는 응답 디코딩 완료 시점이다. TTFT는 첫 토큰 ID 관측까지의 시간이며 Decode tokens/s는 `(생성 토큰 수 - 1) / (마지막 토큰 관측 시각 - 첫 토큰 관측 시각)`으로 계산한다. 생성 길이가 1이면 Decode 처리량은 미정이다. EOS를 포함한 생성 토큰 ID·수·종료 사유·응답을 저장하고, CUDA Allocated/Reserved 현재값·요청 전체 peak, 요청 전후 MemAvailable·Swap 및 요청 중 표본 최소 MemAvailable·최대 Swap을 byte 단위로 기록한다. GPU 장치 검사와 GPU 활동 표본·수집 오류도 기록한다. `gpu_activity_observed`는 성공한 요청 구간에 양수 활동 표본이 있는지 표시한다.
 
@@ -295,27 +297,135 @@ Warm-up 제외 모든 요청의 종료 Allocated는 4068.6 / 3575.1 MiB, 종료 
 
 두 구성은 Q03·Q05·Q06·Q07·Q08에서 동일 응답을 생성했다. Q04·Q09에서 INT4의 사실 오류가 관찰됐고 Q10에서는 INT4가 BF16에서 누락된 단어까지 출력했다. Q01·Q02 역시 두 구성의 설명 품질에 차이가 있다. 이러한 기록은 원본과 각 응답을 대조한 평가 전 관찰이며, 평가표의 10개 정답 상태는 모두 `pending`, 확정 정답 0개, 사람 채점 0개다. 채점 지표별 비율 및 양자화에 따른 품질 변화의 정량화는 독립적인 사람 검토 후 수행한다.
 
-### 후속 이미지 토큰 상한 128·64 실험 구성 추천
+## 실제 BF16 이미지 토큰 예산 비교 결과 (2026-12-21 UTC)
 
-우선 BF16으로 128, 64 순서의 동일한 10개 질문을 평가하고 BF16 256 결과와 비교하는 구성을 추천한다. 전체 `down_proj` INT4는 Allocated를 493.5 MiB 줄였으나 Reserved 증가, 전체 요청 시간·TTFT 증가 및 Q04·Q09의 관찰된 사실 오류가 있어 이미지 토큰 축소의 효과를 우선 BF16에서 확인하는 것이 적절하다. BF16 자체에도 Q01·Q04·Q10 등에서 오류 또는 조건 위반이 관찰되므로 원본 이미지와 별도로 확정한 사람 정답을 품질 비교에 사용한다.
+256토큰 상한 INT4에서 CUDA Allocated 감소, TTFT·요청 시간 증가와 응답 변화가 관측되어 이미지 토큰 축소 효과는 BF16으로 비교했다. 이번 정리에는 아래 지정된 원본 세 개를 사용했다.
 
-이미지 상한 이외의 모델 리비전, 평가표·질문, 생성 상한 128, Greedy·EOS 설정, 배치 1, SDPA·KV Cache·Seed·계측 조건을 유지한다. CPU Processor 사전 검증에서 128·64 상한의 실제 이미지 토큰 수가 이미 확인됐다. 실제 GPU 평가에서는 이미지 토큰 수·전체 입력 토큰, TTFT, 생성 길이·종료 사유, Decode 처리량, Allocated/Reserved, MemAvailable·Swap을 동일 방식으로 기록한다. 특히 OCR(Q09·Q10), 개수(Q05·Q06), 객체 식별(Q03·Q04)의 세부 정보 손실과 질문 준수를 함께 검토한다.
+| 상한 | 원본 결과 (프로젝트 상대 경로) | 실행 시각 (UTC) |
+| --- | --- | --- |
+| 256 | `results/vlm/quality_baseline/full-bf16-256-olgn28fg/result.json` | 06:00:53~06:02:34 |
+| 128 | `results/vlm/quality_baseline/full-bf16-128-qme65b1k/result.json` | 06:11:30~06:13:05 |
+| 64 | `results/vlm/quality_baseline/full-bf16-64-u6f88vrp/result.json` | 06:34:13~06:35:37 |
 
-후속 실행용 명령은 아래와 같다. 이번에는 실행하지 않았다.
+기존 128·64 실행에 기록된 명령은 아래와 같다. 이번 정리는 저장 결과의 CPU 분석만 수행했다.
 
 ```bash
 ./.venv-vlm/bin/python -B src/vlm/quality_baseline.py run --variant bf16 --scope full --max-image-tokens 128
 ./.venv-vlm/bin/python -B src/vlm/quality_baseline.py run --variant bf16 --scope full --max-image-tokens 64
 ```
 
-128·64의 INT4 평가는 BF16 이미지 토큰 예산 비교 및 사람 품질 검토 이후, 양자화와 이미지 축소를 함께 적용할 필요가 있을 때 각 상한의 BF16과 동일 조건으로 추가하는 것을 추천한다. 각 구성에서 독립 프로세스와 동일 Warm-up을 사용하고 시스템 자원 상태 및 반복 측정의 변동을 확인해야 한다.
+세 결과는 각각 전체 평가 PASS(10/10), Q01 Warm-up 1회 및 항목별 측정 1회다. 모델 리비전·의존성·GPU·BF16 배치·SDPA·생성 조건·계측 조건, 평가표 및 원본 이미지 SHA-256, 질문과 순서가 일치했다. 모든 요청에서 `cuda:0` 입력·출력, 양수 GPU 활동 표본, EOS 종료, 생성 ID 개수와 Streamer 관측 토큰 수 일치를 확인했다. 생성 상한 도달 및 자원 수집 오류는 없었다. 이미지 토큰 수는 Grid 계산값 및 위 CPU Processor 사전 검증 결과와 일치했다. 이미지 최소 픽셀은 256·128 조건에서 65536, 64 조건에서 32768이며 최대 픽셀은 각각 262144, 131072, 65536이다.
+
+### 실제 이미지 토큰·시간·생성 길이
+
+Warm-up을 제외했으며 각 셀은 256 / 128 / 64 순서다. 생성 토큰 수는 EOS를 포함한다.
+
+| 항목 | 이미지 토큰 | 요청 시간 (s) | TTFT (s) | Decode (tokens/s) | 생성 토큰 |
+| --- | --- | --- | --- | --- | --- |
+| Q01 | 247 / 117 / 54 | 10.036 / 8.687 / 5.839 | 0.400 / 0.495 / 0.211 | 9.446 / 9.523 / 9.598 | 92 / 79 / 55 |
+| Q02 | 220 / 120 / 60 | 2.913 / 2.790 / 2.685 | 0.347 / 0.286 / 0.201 | 9.360 / 9.588 / 9.669 | 25 / 25 / 25 |
+| Q03 | 240 / 110 / 56 | 0.499 / 0.373 / 0.307 | 0.395 / 0.269 / 0.202 | 9.727 / 9.731 / 9.680 | 2 / 2 / 2 |
+| Q04 | 160 / 117 / 54 | 0.477 / 0.460 / 0.394 | 0.269 / 0.250 / 0.188 | 9.681 / 9.597 / 9.781 | 3 / 3 / 3 |
+| Q05 | 247 / 117 / 54 | 0.454 / 0.351 / 0.291 | 0.350 / 0.248 / 0.187 | 9.760 / 9.813 / 9.730 | 2 / 2 / 2 |
+| Q06 | 256 / 121 / 64 | 0.474 / 0.346 / 0.298 | 0.364 / 0.243 / 0.193 | 9.157 / 9.818 / 9.646 | 2 / 2 / 2 |
+| Q07 | 160 / 117 / 54 | 0.470 / 0.441 / 0.392 | 0.263 / 0.236 / 0.186 | 9.725 / 9.836 / 9.749 | 3 / 3 / 3 |
+| Q08 | 247 / 117 / 54 | 0.562 / 0.448 / 0.392 | 0.355 / 0.241 / 0.184 | 9.732 / 9.703 / 9.707 | 3 / 3 / 3 |
+| Q09 | 234 / 117 / 54 | 0.885 / 0.756 / 0.720 | 0.365 / 0.240 / 0.195 | 9.656 / 9.723 / 9.544 | 6 / 6 / 6 |
+| Q10 | 234 / 117 / 54 | 0.678 / 0.561 / 0.600 | 0.365 / 0.251 / 0.187 | 9.640 / 9.719 / 9.707 | 4 / 4 / 5 |
+| 평균 | 224.5 / 117.0 / 55.8 | 1.745 / 1.521 / 1.192 | 0.347 / 0.276 / 0.193 | 9.588 / 9.705 / 9.681 | 14.2 / 12.9 / 10.6 |
+
+- 256 대비 128·64에서 평균 실제 이미지 토큰은 각각 47.9%·75.1% 감소했다. 평균 전체 입력 토큰은 261.6 → 154.1 → 92.9개였다.
+- 평균 요청 시간은 각각 12.8%·31.7%, TTFT는 20.6%·44.3% 감소했다. 평균 Decode 처리량은 1.22%·0.97% 증가하는 수준이었다. 평균 Decode 시간은 1.396 → 1.244 → 0.997초이며 생성 토큰 합계는 142 → 129 → 106개다.
+- Q01의 생성 길이는 92 → 79 → 55개, Decode 시간은 9.634 → 8.191 → 5.626초로 줄었다. 256에서 64로 줄일 때 전체 10개 요청 시간 합계의 감소량 5.530초 중 Q01 감소량은 4.198초(약 75.9%)다. 길이 변화의 영향을 크게 받았다. 128의 Q01 TTFT는 오히려 증가했으며 전처리 시간도 0.026 → 0.124초로 증가했다. 해당 변동의 원인은 미확인이다.
+- 생성 길이가 동일한 256/128의 Q02~Q10 9개 쌍에서는 평균 요청 시간 0.823 → 0.725초, TTFT 0.341 → 0.251초, Decode 9.604 → 9.725 tokens/s였다. 256/64의 Q02~Q09 8개 쌍에서는 각각 0.842 → 0.685초, 0.339 → 0.192초, 9.600 → 9.688 tokens/s였다. 동일 길이에서도 TTFT 감소가 관측됐다. Q10은 64에서 1토큰 더 생성했고 128보다 요청 시간이 늘었다.
+- TTFT는 전처리·전송·Vision·Prefill과 첫 토큰 관측까지의 비용을 포함한다. 입력 축소로 첫 토큰까지의 시간이 감소한 경향은 확인했으나 개별 연산의 커널 가속은 미측정이다. Decode 처리량 변화는 작고 짧은 응답에서는 표본 토큰도 적어 연산 가속이나 통계적 유의성을 확정할 수 없다.
+
+### 메모리 및 시스템 자원
+
+측정 10개 요청의 기록을 MiB로 환산했다.
+
+| 지표 | 256 | 128 | 64 |
+| --- | ---: | ---: | ---: |
+| 요청 종료 CUDA Allocated (모든 항목 동일) | 4068.6 | 4068.6 | 4068.6 |
+| 평균 요청 Peak Allocated | 4118.8 | 4097.7 | 4085.7 |
+| 최대 요청 Peak Allocated | 4125.6 | 4099.9 | 4087.6 |
+| 요청 종료 / Peak Reserved (모든 항목 동일) | 4194 | 4144 | 4134 |
+| 요청 중 최소 MemAvailable 표본 | 675.2 | 634.5 | 907.7 |
+| 요청 중 최대 Swap used 표본 | 1179.8 | 1276.0 | 1382.8 |
+| 첫 측정 직전 MemAvailable | 708.8 | 644.8 | 936.1 |
+| 첫 측정 직전 Swap used | 1177.0 | 1269.8 | 1381.3 |
+
+256 대비 64에서 최대 Peak Allocated가 약 38.0 MiB, Reserved가 60 MiB 감소했다. 요청 종료 Allocated는 동일했다. 공유 RAM과 Swap 초기 상태가 구성마다 달라 시스템 메모리 차이 전체를 이미지 토큰 축소 효과로 귀속할 수 없다. GPU 자원 표본 수는 요청별 256에서 2~49개, 128에서 1~42개, 64에서 1~28개여서 순간 최대치 및 Swap I/O는 미확인이다.
+
+### 질문별 응답 변화
+
+위 원본 이미지 관찰 및 정답 후보를 참고해 저장된 응답의 변화를 기록했다. 독립적인 사람 정답 확정과 채점은 미수행이다.
+
+| 항목 | 256 | 128 | 64 | 관찰 |
+| --- | --- | --- | --- | --- |
+| Q01 | 주방·거실, TV·꽃병(두 문장) | 실내, 냉장고·꽃병 | 주방, TV·꽃병 | 128·64는 한 문장, 냉장고·주방 및 꽃병 재질은 이미지 근거가 불충분하거나 재검토 필요 |
+| Q02 | 해변에서 승마 | 동일 | 동일 | 장소·활동 유지 |
+| Q03 | 곰 | 곰 | 곰 | 동일 |
+| Q04 | giraffe | giraffe | giraffe | 동물 종류 유지, 한국어 조건 위반 지속 |
+| Q05 | 3 | 3 | 3 | 얼룩말 개수 유지 |
+| Q06 | 2 | 2 | 2 | 기린 개수 유지 |
+| Q07 | 왼쪽 | 왼쪽 | 왼쪽 | 변기와 세면대 관계 유지 |
+| Q08 | 왼쪽 | 왼쪽 | 왼쪽 | 벽난로와 장식장 관계 유지 |
+| Q09 | cero emisiones | cero emisiones | centro emisiones | 64에서 첫 단어 변화, 기존 이미지 관찰과 불일치 |
+| Q10 | TRAFFIC | TRAFFIC | TRAFFIC LIGHT | 64에서 누락되던 두 번째 단어 출력 |
+
+256/128은 Q02~Q10의 생성 ID가 모두 일치했고 256/64는 Q02~Q08의 생성 ID가 일치했다. 64에서 OCR 두 사례의 응답 변화 방향이 서로 다르며 장면 설명도 변했다. 정량적인 품질 보존 여부와 적정 이미지 상한은 미확정이다.
+
+### 집계 재현 및 검증
+
+기존 `measured_requests`, `request_metrics`, `summarize_requests`를 재사용했다. 동일 상한의 BF16/INT4 비교 전용 `compare_results`는 위 256 비교에서 사용했으며, 다른 이미지 상한의 BF16 비교는 메모리에서 직접 집계했다. 아래 명령은 모델을 로딩하지 않고 저장된 JSON에서 위 지표를 재계산한다.
+
+```bash
+./.venv-vlm/bin/python -B - <<'PY'
+import json
+import sys
+from pathlib import Path
+from statistics import mean
+sys.path.insert(0, 'src/vlm')
+from quality_baseline import CASE_FILE, load_cases, measured_requests
+from benchmark import request_metrics, summarize_requests
+from common import sha256_file
+root = Path('results/vlm/quality_baseline')
+cases = load_cases(CASE_FILE)
+for name in ('full-bf16-256-olgn28fg', 'full-bf16-128-qme65b1k',
+             'full-bf16-64-u6f88vrp'):
+    path = root / name / 'result.json'
+    result = json.loads(path.read_text())
+    assert result['cases'] == cases
+    assert result['case_file_sha256'] == sha256_file(CASE_FILE)
+    requests = measured_requests(result, 'bf16')
+    for request in requests:
+        assert request_metrics(request['timestamps_ns'], request['generated_tokens']) == request['metrics']
+    summary = summarize_requests(result['requests'])
+    assert summary == result['summary']
+    print(name, sha256_file(path), summary)
+    print('means:', {key: mean(q[key] for q in requests)
+                     for key in ('image_tokens', 'prompt_tokens', 'generated_tokens')})
+    for key in ('allocated_bytes', 'reserved_bytes', 'max_allocated_bytes', 'max_reserved_bytes'):
+        values = [q['cuda_after'][key] / 2**20 for q in requests]
+        print(key, mean(values), max(values))
+    print('MemAvailable min:', min(q['resources']['mem_available_sample_min_bytes']
+                                  for q in requests) / 2**20)
+    print('Swap max:', max(q['resources']['swap_used_sample_max_bytes']
+                           for q in requests) / 2**20)
+    for q in requests:
+        print(q['item_id'], q['image_tokens'], q['generated_tokens'], q['metrics'], q['response'])
+PY
+```
+
+원본 `summary`와 타임스탬프 재계산 및 집계값이 모두 일치했다. 세 지정 원본과 기존 결과·평가표를 보존했다. 별도 64토큰 기록 `full-bf16-64-qqf95qbl`은 PASS, `full-bf16-64-x5jqxqx4`는 사전 확인 단계의 `KeyboardInterrupt`로 FAIL(요청 0개)이었다. 이 두 기록은 지정 비교에서 제외했으며 구성별 통제된 반복 측정과 통계 검증은 미수행 상태다.
 
 ## 트러블슈팅, 미확인 항목 및 잠재적 위험
 
 - SHA-256 불일치나 원본 파일 누락 시 평가표와 기존 로컬 파일을 확인한다. 정답 확정 또는 질문 수정 시 두 구성에 동일 평가표를 사용한다.
 - 메모리 부족, CUDA 할당 실패 및 `tegrastats` 오류가 발생하면 원본 실패 결과와 표본·오류 기록을 확인한다. 강제 종료 시 최종 JSON이 남지 않을 수 있다. 생성 상한 128은 이전 64보다 KV Cache가 더 커질 수 있어 공유 RAM 부족·Swap 증가의 위험이 있다.
-- 기존 Smoke와 256토큰 상한 전체 평가의 GPU 실행 성공, GPU 활동, 입출력·시간·메모리·응답은 기록으로 확인했다. 확정 정답 및 사람 채점, 동일 구성의 전체 평가 반복 측정은 미완료 상태다. 자원 표본 사이의 순간 메모리·GPU 활동, Swap I/O, 클럭·온도·계측 오버헤드는 미확인이다.
-- 후속 128·64 이미지 토큰 상한의 모델 실행과 품질·성능 비교는 미실행 상태다.
+- 기존 Smoke, BF16·INT4 256 및 BF16 128·64의 전체 GPU 비교 실행·결과 분석을 완료했다. 정답 확정 0개, 사람 채점 0개이며 구성별 통제된 반복 측정은 미수행이다. 자원 표본 사이의 순간 메모리·GPU 활동, Swap I/O, 클럭·온도·계측 오버헤드는 미확인이다.
+- 128·64 INT4 평가, 양자화와 이미지 축소의 결합 효과, 정량 품질 비교 및 추가 최적화 실험은 보류했다. 현재 탐색은 종료했으며 Lab 06 전체 목표는 진행 중이다.
 
 ## 참고 자료
 
