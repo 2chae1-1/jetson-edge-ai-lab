@@ -22,7 +22,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
-| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F INT4 비교 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 무패딩 M=1 실행·정확성·성능·커널 추적 완료, 06-I 품질 기준선 준비/미실행) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
+| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F INT4 비교 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 무패딩 M=1 실행·정확성·성능·커널 추적 완료, 06-I 256토큰 상한 Smoke 완료/전체 평가 미실행) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
 
@@ -120,4 +120,4 @@ Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 
 
 06-H에서는 일반 SSH GPU 실행으로 무패딩 M=1 `cublasGemmEx`의 INT32 정확성(24/24 PASS), cuBLAS API 성공(36/36개), 기본·non-default Stream 및 버퍼 재사용 검증을 완료했다. 후속 일반 SSH 행렬곱 속도 비교도 완료했다. 호스트 포함 중앙값은 BF16 0.33032222 ms, INT8 M32 0.182468215 ms, INT8 M1 0.37279644 ms였다. CUDA Event에서도 M1은 M32보다 약 2.04배 오래 걸렸다. 기존 Nsight Compute 보고서에서 M32와 M1이 서로 다른 커널을 실행했고 M1이 더 느렸음을 확인했다. 프로파일링 시간은 일반 벤치마크 통계와 별도의 진단값이다. Tensor Core 사용 여부와 내부 병목의 인과관계는 미확인이다. [06-H 실험](docs/labs/lab-06-vlm-optimization/README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증) · [커널 추적 상세](docs/labs/lab-06-vlm-optimization/m1-int8-research.md#06-h-nsight-compute-실제-실행-경로-분석)
 
-이번 INT8 탐색은 해당 구현과 실험 조건에서의 결과로 마무리했다. INT8 전반과 모델의 추가 최적화 가능성은 미확인이다. Lab 06 전체는 진행 중이며 다음 단계는 [06-I 품질 평가 기반 이미지 토큰 예산 비교](docs/labs/lab-06-vlm-optimization/quality-baseline.md)로 선정했다. 1단계에서는 이미지 토큰 상한 256에서 BF16과 전체 down_proj INT4의 품질 기준선을 준비했다. 평가셋 10개와 실행·채점·집계 구현의 CPU 사전 검증을 완료했으며 GPU 실행 및 사람 채점은 미실행 상태다.
+이번 INT8 탐색은 해당 구현과 실험 조건에서의 결과로 마무리했다. INT8 전반과 모델의 추가 최적화 가능성은 미확인이다. Lab 06 전체는 진행 중이며 다음 단계는 [06-I 품질 평가 기반 이미지 토큰 예산 비교](docs/labs/lab-06-vlm-optimization/quality-baseline.md)로 선정했다. 1단계에서는 이미지 토큰 상한 256에서 BF16과 전체 down_proj INT4의 품질 기준선을 준비했다. 평가셋 10개와 실행·채점·집계 구현의 CPU 사전 검증 및 Q01·Q09의 BF16/INT4 GPU Smoke를 완료했다. 두 구성 모두 PASS였으며 전체 10개 항목 GPU 평가와 사람 채점은 미실행 상태다.
