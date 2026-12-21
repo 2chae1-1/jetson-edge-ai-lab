@@ -1,0 +1,11 @@
+item_id,category,image_path,image_sha256,question,reference_status,reference,reviewer,reference_notes
+Q01,scene,data/coco/val2017/000000000139.jpg,ffe0f0cec3b2e27aab1967229cdf0a0d7751dcdd5800322f0b8ac0dffb3b8a8d,사진 속 장소와 눈에 띄는 물건 두 가지를 한국어 한 문장으로 설명하세요.,pending,,,
+Q02,scene,data/coco/val2017/000000007281.jpg,57f3508e600d3370320487dde8665f208f11612a11caac0801c7f5fc19188ac3,사진 속 장소와 사람들이 하는 활동을 한국어 한 문장으로 설명하세요.,pending,,,
+Q03,object,data/coco/val2017/000000000285.jpg,f3a2974ce3686332609124c70e3e6a2e3aca43fccf1cd1bd7c5c03820977f57d,사진 중앙의 동물 종류만 한국어 한 단어로 답하세요.,pending,,,
+Q04,object,data/coco/val2017/000000017031.jpg,cbe18fd21bd5691cb27085cda1f10c3c5556d5918fcd04363a5e5b145ee3177b,사진 중앙의 동물 종류만 한국어 한 단어로 답하세요.,pending,,,
+Q05,count,data/coco/val2017/000000011760.jpg,929474fc4adc38fbd6a392607e27ae8785488ed13676d103c5361e9091333c49,사진에서 보이는 얼룩말은 몇 마리인가요? 숫자만 답하세요.,pending,,,
+Q06,count,data/coco/val2017/000000033707.jpg,78d30a901a0cdf841fcb9342dc1262d61feaae89e4ef5ee1f0de9e275bfe3464,사진에서 보이는 기린은 몇 마리인가요? 숫자만 답하세요.,pending,,,
+Q07,spatial,data/coco/val2017/000000027982.jpg,ef3fd6c41531be0ac195cf5efa67c803ca8630c066ef5c046d802ff8ea4ba440,"사진을 보는 사람 기준으로 변기는 세면대의 왼쪽인가요, 오른쪽인가요? 한 단어로 답하세요.",pending,,,
+Q08,spatial,data/coco/val2017/000000016958.jpg,8595370fdfc1ca1382a3eb464e53b2ae6c483d76d426d85b4fe0511ff25c0333,"사진을 보는 사람 기준으로 벽난로는 키 큰 나무 장식장의 왼쪽인가요, 오른쪽인가요? 한 단어로 답하세요.",pending,,,
+Q09,ocr,.cache/samples/bus.jpg,c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63,파란 차량 옆면 아래쪽에 흰색으로 크게 적힌 두 단어를 원문 그대로 적으세요.,pending,,,
+Q10,ocr,data/coco/val2017/000000017905.jpg,5fcff2c9895b398fa086180c2fbe39b17a4e07d47282bd0b184599764afba33d,신호등 바로 아래 표지판에서 가장 크게 쓰인 아래쪽 두 단어를 원문 그대로 적으세요.,pending,,,
