@@ -424,7 +424,7 @@ cd /home/linux/jetson-edge-ai-lab
 - 호스트 시간은 묶음 직전에 해당 Stream을 동기화하고 `perf_counter_ns` 측정을 시작해 100회 호출과 종료 Stream 동기화를 포함한다. Python·ctypes·PyTorch 호출, 출력 할당(해당 경로), GPU 작업 완료 대기 비용이 포함된다.
 - CUDA Event 시간은 별도 100회 묶음에서 동일 Stream에 시작·종료 Event를 기록하고 종료 Event 동기화 후 경과 시간을 읽는다. Event 시간에는 GPU 작업 사이의 제출 대기가 포함될 수 있다. 두 타이머 각각의 묶음 전체 시간, 호출당 평균, 6라운드 평균들의 중앙값 및 세 쌍의 속도비(BF16/M32, BF16/M1, M32/M1)를 기록한다. 속도비가 1보다 크면 분모 경로의 지연이 더 짧음을 의미한다.
 - 측정 전과 후에 별도 검증 호출을 실시한다. INT8 두 경로 첫 행을 동일 CPU INT32 내적과 원소별 비교하고 서로 일치하며 불일치 개수와 최대 절대 차이가 0인지 검사한다. 패딩 입력·출력의 나머지 31행이 0인지 확인한다.
-- BF16 출력은 동일 BF16 피연산자의 CPU FP64 내적과 대조해 MAE, RMSE, 최대 절대 오차, relative L2 error 및 유한값 여부를 기록한다. 합성 입력에 대한 실행 확인용 허용 기준으로 `rtol=0.01`, `atol=0.05`를 사용한다(실제 모델 품질 기준은 미설정). 세 경로 출력의 유한값, 고정 Tensor 주소 유지, 형상·dtype·장치, Stream 일치를 확인한다. CPU 참조 산출·오차 검사 및 결과 기록은 시간 측정 밖에서 수행한다.
+- BF16 출력은 동일 BF16 피연산자의 CPU FP64 내적과 대조해 MAE, RMSE, 최대 절대 오차, relative L2 error 및 유한값 여부를 기록한다. 합성 입력에 대한 실행 확인용 허용 기준으로 `rtol=0.01`, `atol=0.05`를 사용한다(실제 모델 품질 기준은 미설정). 아래 실패 분석에 따라 수정한 벤치마크에서는 초기 BF16 reduction 정책을 측정 밖에서 진단하고, `allow_bf16_reduced_precision_reduction=False` 조건으로 기존 허용 기준을 통과한 BF16 Linear를 측정한다. 세 경로 출력의 유한값, 고정 Tensor 주소 유지, 형상·dtype·장치, Stream 일치를 확인한다. CPU 참조 산출·오차 검사 및 결과 기록은 시간 측정 밖에서 수행한다.
 
 #### 일반 SSH 실행 명령
 
@@ -441,5 +441,58 @@ cd /home/linux/jetson-edge-ai-lab
 - Codex 환경에서 실행 시 `NvRmMemInitNvmap failed`와 `CUDA unknown error`가 발생해 CUDA 장치 초기화에 실패했다. [실패 원본](../../../results/vlm/int8_m1_gemmex_benchmark/run-ofmmmeso/result.json)은 `status=FAIL`, `stage=환경 확인`, `cuda_available=false`이며 행렬곱 타이밍 값은 없다. 일반 SSH GPU 실행에서 신규 벤치마크의 정확성 및 실측 시간을 확인해야 한다.
 - 기존 06-H 정수 검증 원본의 SHA-256은 `d13e2dd80f86addf9bf616e7b7201dbb0573df38283bb272ecc42eb1281c1230`이다. 기존 소스와 과거 결과를 보존했다.
 - 반복 입력의 캐시 효과, 클럭·온도·전력 모드 미제어, 타이밍 경계 및 출력 할당 차이, 라이브러리 내부 알고리즘·workspace·Tensor Core 사용 미확인이 해석상의 한계다. 전체 W8A8 경로와 실제 모델 적용·정확도·처리량 검증은 후속 실험으로 남긴다.
+
+
+#### 일반 SSH 첫 속도 비교 실패 분석 및 수정 (2026-12-20 현지 시간)
+
+[실패 원본 result.json](../../../results/vlm/int8_m1_gemmex_benchmark/run-mkf28u6b/result.json)을 검토했다. 일반 SSH에서 2026-12-21 02:09:14 UTC(현지 2026-12-20 21:09:14 EST)에 시작해 02:09:16 UTC에 종료됐다. 환경은 Python 3.10.12, PyTorch 2.8.0, CUDA 12.6, Orin SM 8.7, cuBLAS 12.6.1.4이며 `cuda_available=true`, `native_bf16=true`, `allow_bf16_reduced_precision_reduction=true`였다. 최상위 `status=FAIL`, `stage=측정 전 CPU 참조 대조`이며 `timing_batches`와 `timing_summary`가 생성되지 않았다.
+
+| 검증 항목 | 실패 실행 실제 결과 | 불일치 개수 | 최대 절대 차이 |
+| --- | --- | ---: | ---: |
+| BF16 유한값 | PASS (`all_finite=true`) | 비유한값 0 | — |
+| BF16 CPU FP64 원소별 허용 오차 | FAIL (`within_tolerance=false`) | 원본 미기록 | 1.4011952644214034 |
+| M=32 INT8 첫 행 CPU INT32 정확 일치 | PASS | 0/2048 | 0 |
+| M=1 INT8 CPU INT32 정확 일치 | PASS | 0/2048 | 0 |
+| M=32 나머지 31행이 0 | PASS | 0 | 0 |
+| 두 INT8 출력 첫 행 일치 | PASS | 0 | 0 |
+
+두 INT8 경로의 CPU 참조와 GPU 출력 범위는 모두 -281747 ~ 276638이었다. BF16 MAE 0.13236101514863075, RMSE 0.18983062161317243, relative L2 error 0.0023678633565214617(약 0.236786%), 기준 L2 norm 3628.0612412831083이 기록됐다. 기존 검증의 `torch.allclose`는 출력별 절대 차이가 `0.05 + 0.01 × |CPU 참조|` 이내인지 확인한다. 원본에는 허용 범위를 초과한 BF16 채널 번호·참조값·출력값이 없어 불일치 개수나 개별 채널의 오차 원인을 추정할 수 없다. 집계 검증을 실패시킨 직접 원인은 BF16의 `within_tolerance=false`이며, INT8 정수 연산과 유한값 확인은 통과했다.
+
+| Tensor | dtype | shape | stride |
+| --- | --- | --- | --- |
+| BF16 가중치 | BF16 | [2048, 6144] | [6144, 1] |
+| BF16 입력 | BF16 | [1, 6144] | [6144, 1] |
+| BF16 출력 | BF16 | [1, 2048] | 원본 미기록(연속성 검사 통과) |
+| INT8 가중치 | INT8 | [2048, 6144] | [6144, 1] |
+| INT8 가중치 전치 view | INT8 | [6144, 2048] | [1, 6144] |
+| M=1 INT8 입력 | INT8 | [1, 6144] | [6144, 1] |
+| M=32 INT8 입력 | INT8 | [32, 6144] | [6144, 1] |
+| M=32 출력 | INT32 | [32, 2048] | [2048, 1] |
+| M=1 출력 | INT32 | [1, 2048] | [2048, 1] |
+
+기록된 입력·가중치·INT32 출력은 모두 `cuda:0`에 배치됐고 4바이트 주소 정렬 조건을 만족했다. BF16 출력의 shape·dtype·장치와 연속성은 비교 코드 진입 전 `check_tensor`에서 확인됐으며 stride는 당시 JSON에 저장되지 않았다.
+
+- 24/24개 비교를 통과한 [기존 정수 검증](../../../src/vlm/int8_m1_gemmex_check.py)은 CPU에서 직접 생성한 INT8 균등 난수 및 경계값 입력을 GPU로 복사했다. 이번 벤치마크는 CUDA에서 BF16 난수를 만들고 기존 FP32 대칭 양자화로 INT8 코드를 준비했다. CPU 참조는 두 경로 모두 계산에 사용한 실제 INT8 코드로 산출한다. 이전 정수 검증에는 BF16 Linear 검증이 없었다.
+- 두 코드의 직접 호출은 동일한 `Cublas.gemm`, TN layout, INT8/INT32 타입, `alpha=1`, `beta=0`을 사용한다. M=32는 INT8 가중치 전치 view를 사용하고 M=1은 원래 연속 가중치 저장소를 사용한다. 기존 `pad_input`이 나머지 31행을 0으로 초기화하며 실제 실패 결과에서도 패딩 입력·출력 행이 모두 0이었다.
+- 소스에서 M=32와 M=1 INT32 출력 버퍼는 개별 할당돼 두 경로가 동일 출력 버퍼를 공유하지 않는다. 기본 Stream에서 두 경로를 제출하고 CPU 대조 전에 `stream.synchronize()`를 호출한다. 실패 원본의 PyTorch·cuBLAS Stream은 모두 0이며 일치했다. `cublasGemmEx`와 handle 생성·버전 조회·pointer mode·Stream 연결·조회·해제까지 7개 API 호출은 반환 코드 0이었다. 이 기록에서는 전치·패딩·출력 덮어쓰기·Stream 오류가 관측되지 않았다. 실제 저장소 주소의 상호 독립성과 주소 유지까지는 당시 JSON에서 별도로 기록하지 않았다.
+
+##### BF16 누산 정책 수정 근거
+
+실패 실행에서 BF16 reduced-precision reduction이 허용돼 있었다. PyTorch 2.8은 일부 GEMM에서 중간 누산을 낮은 정밀도로 줄일 수 있으며, BF16의 해당 옵션을 비활성화하는 정확도 우선 설정을 제공한다. [PyTorch 2.8 Numerical accuracy](https://docs.pytorch.org/docs/2.8/notes/numerical_accuracy.html#reduced-precision-reduction-for-fp16-and-bf16-gemms)
+
+실패 JSON만으로 실제 GPU 커널의 중간 누산 정밀도와 BF16 오차의 세부 발생 위치를 확정할 수 없다. 수정한 벤치마크는 다음과 같이 동일 피연산자·동일 CPU 참조를 사용한 정책 비교를 추가했다.
+
+1. 측정 전에 초기 BF16 정책의 결과를 `bf16_initial_policy_probe`에 기록한다. 유한값, 범위를 초과한 원소 수, 최대 절대 차이, 최초 불일치 채널·참조·출력·허용 범위를 확인한다.
+2. PyTorch 프로세스 내부에서 `torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False`로 설정하고 기존 `rtol=0.01`, `atol=0.05` 및 CPU FP64 비교를 유지한다. 이 상태의 BF16 Linear를 벤치마크하므로 06-G의 기존 reduced-precision 허용 BF16 시간과 직접 동일 조건으로 해석할 수 없다. 종료 시 기존 설정을 복원한다.
+3. 각 출력의 dtype·shape·stride·장치, 경로별 비교 결과, `failed_checks`를 기록한다. 새 `preparation_checks`에서 전치 view의 주소와 stride, 고정 Tensor 저장소의 독립성, 패딩 첫 행의 입력 일치 및 나머지 0행을 확인한다. INT32 두 출력은 검증 호출 전에 가능한 누산 범위 밖인 -123456789로 채워 정확한 결과 및 전체 0 패딩 행으로 덮어써졌는지 검사한다.
+4. 두 INT8 경로는 기존 CPU INT32 참조와 원소별 정확 일치가 필수이며 허용치는 0이다. BF16 유한값 및 기존 오차 기준, INT32 일치, 패딩, Stream, 측정 전 고정 주소 검사가 모두 통과한 뒤에만 Warm-up과 타이머를 실행한다. 측정 후 동일 검증을 반복한다.
+
+##### 수정 사전 검증 및 재실행
+
+기존 실패 조건(유한 BF16이 허용 범위 초과, 양쪽 INT8은 정확히 일치)을 소형 CPU 대체 실행으로 재현했다. 수정 후 초기 정책에서만 BF16 불일치를 주입해 초기 진단 FAIL, 수정된 정책의 검증 PASS, 이후에만 측정 함수 호출, 6개 교대 순서, handle 해제 및 정책 복원을 확인했다. 두 정책 모두에서 BF16 허용 오차를 위반한 경우와 M=32·M=1 각 경로에 INT32 1 차이를 주입한 경우는 정확한 실패 항목과 불일치 개수·최대 차이를 기록하고 타이머를 실행하지 않았다. 비유한 BF16 출력도 FAIL 및 JSON 저장 가능 상태로 확인했다. Python 구문과 CLI 도움말 검사를 통과했다. CPU 대체 검사는 실제 GPU 정확도 개선을 증명하는 결과로 사용하지 않는다.
+
+Codex 환경에서는 CUDA 초기화가 여전히 실패해 실제 BF16 정책 변경 효과와 신규 GPU 타이밍은 미확인이다. 위 일반 SSH 명령으로 재실행하면 새 `run-*/result.json`을 생성하고 초기 정책 진단과 수정된 정책의 `verification.before`를 비교할 수 있다. 수정 정책에서도 BF16 오차가 초과되면 측정 전 중단하며 새 불일치 기록을 근거로 조사한다. 기존 실패 원본 SHA-256은 `b17259748e57b158553087e1c2ccaa720d0cfe4da33aa6b3914d6c445838dda8`으로 대조했다. 기존 24/24 PASS 원본과 정수 검증 코드도 보존했다.
+
+잠재적 해석 변수는 BF16 누산 정책에 따른 커널 선택·속도 차이, 실제 내부 누산 방식 및 반복 입력의 캐시 효과다. 이번 수정의 범위는 세 행렬곱 정확성 검사와 타이밍 진입 조건이며 전체 W8A8 경로 및 전체 모델 적용은 후속에 남긴다.
 
 [Lab 목차](../README.md)
