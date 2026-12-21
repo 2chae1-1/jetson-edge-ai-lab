@@ -22,7 +22,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
-| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 첫 단계 GPU 검증 대기) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
+| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 정수 GPU 검증 완료·행렬곱 속도 비교 대기) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
 
@@ -117,3 +117,5 @@ Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 
 [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)의 06-F에서는 BF16과 전체 `down_proj` INT4(28개) 구성별 Warm-up 1회 및 측정 3회를 완료했다. 모든 요청은 EOS 없이 64토큰 상한에 도달했다. INT4 교체 직후 CUDA Allocated는 4059.46 → 3565.96 MiB로 **493.50 MiB(약 12.16%) 감소**했다. 평균 요청 시간은 7.186 → 7.289초, TTFT는 0.461 → 0.605초, Decode 시간은 6.724 → 6.682초, Decode 처리량은 9.369 → 9.429 tokens/s였다. 요청 지연 개선은 관찰되지 않았으며 약 0.63%의 Decode 처리량 차이로 가속을 확정할 수 없다. 답변 품질 보존과 내부 병목 원인은 미검증이다. 06-F 측정·분석을 완료했고 다른 최적화 및 품질 비교 목표가 남아 Lab 06 전체는 진행 중이다.
 
 06-G의 합성 단일 `down_proj` GPU 재현 실험에서 W8A8·32행 패딩 경로의 CPU 정수 참조 일치 및 BF16 복원을 확인했다. 후속 [전체 경로 단계별 비용 및 버퍼 재사용 진단](docs/labs/lab-06-vlm-optimization/README.md#후속-실험-int8-전체-경로-비용-진단-및-버퍼-재사용)에서는 BF16 0.406840 ms, INT8 행렬곱 단독 0.212270 ms, INT8 전체 경로 0.916550 ms, 버퍼 재사용 전체 경로 0.747171 ms의 중앙값을 관측했다. 재사용으로 INT8 전체 경로 지연이 약 **18.48% 감소**했으나 BF16보다 약 **1.84배** 길었다. 네 입력의 버퍼 재사용 수치 검증은 모두 PASS였으며 기존 경로의 relative L2 error는 약 1.266%였다. 독립 진단에서는 입력 양자화의 시간이 가장 길었으며 해당 측정값은 전체 경로의 시간 기여율로 해석할 수 없다. 이 W8A8·32행 패딩 경로의 탐색을 완료했으며 전체 모델 교체와 추가 최적화 구현은 진행하지 않는다. 다른 INT8 경로와 실제 모델의 성능·품질은 미검증이다.
+
+06-H에서는 일반 SSH GPU 실행으로 무패딩 M=1 `cublasGemmEx`의 INT32 정확성(24/24개 비교), cuBLAS API 성공(36/36개), 기본·non-default Stream 및 버퍼 재사용 검증을 완료했다. BF16 Linear, 기존 32행 패딩 INT8, 무패딩 M=1 INT8의 행렬곱 속도 비교를 구현했으며 일반 SSH 실측이 남아 있다. [06-H 실험](docs/labs/lab-06-vlm-optimization/README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증)

@@ -197,3 +197,7 @@ M=1에 대응하는 커널을 직접 구성할 수 있는 점이 장점이다. `
 - **확인 완료** — 설치 PyTorch 2.8.0·CUDA 12.6의 버전, 디스패치 등록·연산 스키마 및 Meta 구현, cuBLAS/cuBLASLt 12.6.1.4와 CUDA C++ 도구 및 헤더, TensorRT 10.3.0, 추가 패키지 부재를 조회했다. 공식 문서의 정수 GEMM 타입·layout·정렬 조건을 비교했고 `m=2048, n=1, k=6144`에 적용할 수 있는 구성을 설계했다. 공개 CUDA `dp4a`의 SM 8.7 적용 근거 및 별도 W8A16 설계를 확인했다.
 - **미확인** — `n=1`의 실제 cuBLAS·cuBLASLt 실행 및 heuristic, Tensor Core 사용, 전용 GEMV 컴파일 및 GPU 정확성, 새 입력과 scale 처리, CUDA Graph capture 지원, 모든 후보의 전체 지연·메모리·실제 모델 품질이다. 이번 조사에서 새 GPU 벤치마크를 생성하지 않았다.
 - **잠재적 위험** — 정렬·stride·전치 오류, Stream 및 버퍼 수명·동시 이용 문제, cuBLAS workspace 및 allocator 외부 메모리, FP32 반올림과 BF16 변환 차이, GPU 캐시·클럭·온도 변동 및 구현 버전별 지원 제약이다. 외부 패키지 설치, 시스템 변경, 전체 모델 교체는 수행하지 않았다.
+
+## 후속 검증 진행 상황 (2026-12-20 현지 시간)
+
+Lab 06-H의 첫 후보인 `cublasGemmEx`를 구현하고 일반 SSH의 Jetson Orin에서 검증했다. 두 형상·두 Stream·여섯 입력의 24개 CPU INT32 비교와 36개 cuBLAS API 호출이 모두 성공했다. BF16 Linear, M=32 패딩 INT8, M=1 무패딩 INT8의 행렬곱 비교를 별도 구현했으며 GPU 속도 실측은 대기 중이다. 위 조사 당시 미확인 항목 중 해당 정수 실행과 Stream 검증을 완료했다. 전체 W8A8 경로, 다른 후보 및 실제 모델 적용은 후속 범위다. [Lab 06-H 실제 결과 및 측정 설계](README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증)
