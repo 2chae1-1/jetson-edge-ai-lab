@@ -136,7 +136,8 @@ def load_model_and_processor(torch, device, result, timestamps=None, *, checkpoi
     return model, processor
 
 
-def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=None, *, checkpoint=None):
+def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=None,
+                   *, checkpoint=None, max_image_tokens=MAX_IMAGE_TOKENS):
     result["stage"] = "전처리"
     if timestamps is None:
         print("[2/3] 단일 이미지 및 질문 전처리", flush=True)
@@ -144,8 +145,8 @@ def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=N
     patch_size = processor.image_processor.patch_size
     merge_size = processor.image_processor.merge_size
     pixels_per_token = (patch_size * merge_size) ** 2
-    min_pixels = 64 * pixels_per_token
-    max_pixels = MAX_IMAGE_TOKENS * pixels_per_token
+    min_pixels = min(64, max_image_tokens // 2) * pixels_per_token
+    max_pixels = max_image_tokens * pixels_per_token
     messages = [{"role": "user", "content": [
         {"type": "image"}, {"type": "text", "text": prompt},
     ]}]
@@ -165,7 +166,7 @@ def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=N
     })
     if (inputs["input_ids"].shape[0] != 1 or grid.shape != (1, 3)
             or image_tokens != int(grid[0].prod().item()) // merge_size**2
-            or not 0 < image_tokens <= MAX_IMAGE_TOKENS):
+            or not 0 < image_tokens <= max_image_tokens):
         raise RuntimeError(f"이미지 수 또는 토큰 제한 검증 실패: {image_tokens}")
     mark_time(timestamps, "preprocess_end", checkpoint)
     inputs = inputs.to(device=device, dtype=torch.bfloat16)
@@ -185,7 +186,7 @@ def prepare_inputs(torch, device, processor, image, prompt, result, timestamps=N
 
 
 def generate_response(torch, device, model, processor, inputs, result, timestamps=None, streamer=None,
-                      *, checkpoint=None):
+                      *, checkpoint=None, max_new_tokens=MAX_NEW_TOKENS):
     result["stage"] = "생성"
     if timestamps is None:
         print("[3/3] Greedy decoding", flush=True)
@@ -197,7 +198,7 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
     with torch.inference_mode():
         mark_time(timestamps, "generate_start", checkpoint)
         generated = model.generate(
-            **inputs, max_new_tokens=MAX_NEW_TOKENS,
+            **inputs, max_new_tokens=max_new_tokens,
             eos_token_id=eos_token_ids,
             do_sample=False, num_beams=1, use_cache=True,
             temperature=1.0, top_p=1.0, top_k=50,
@@ -213,7 +214,7 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
     result["generated_token_ids"] = token_ids
     result["last_token_id"] = token_ids[-1] if token_ids else None
     eos_reached = result["last_token_id"] in (eos_token_ids or [])
-    token_limit_reached = len(token_ids) == MAX_NEW_TOKENS
+    token_limit_reached = len(token_ids) == max_new_tokens
     result["eos_reached"] = eos_reached
     result["token_limit_reached"] = token_limit_reached
     result["finish_reason"] = {
@@ -223,16 +224,18 @@ def generate_response(torch, device, model, processor, inputs, result, timestamp
         (False, False): "unknown",
     }[eos_reached, token_limit_reached]
     result["response"] = processor.batch_decode(new_tokens, skip_special_tokens=True)[0].strip()
-    if (generated.device != device or not 0 < result["generated_tokens"] <= MAX_NEW_TOKENS
+    if (generated.device != device or not 0 < result["generated_tokens"] <= max_new_tokens
             or not result["response"]):
         raise RuntimeError("생성 장치, 토큰 수 또는 응답 검증 실패")
     mark_time(timestamps, "response_end", checkpoint)
 
 
 def run_request(torch, device, model, processor, image, prompt, result, timestamps=None, streamer=None,
-                *, checkpoint=None):
-    inputs = prepare_inputs(torch, device, processor, image, prompt, result, timestamps, checkpoint=checkpoint)
-    generate_response(torch, device, model, processor, inputs, result, timestamps, streamer, checkpoint=checkpoint)
+                *, checkpoint=None, max_image_tokens=MAX_IMAGE_TOKENS, max_new_tokens=MAX_NEW_TOKENS):
+    inputs = prepare_inputs(torch, device, processor, image, prompt, result, timestamps, checkpoint=checkpoint,
+                            max_image_tokens=max_image_tokens)
+    generate_response(torch, device, model, processor, inputs, result, timestamps, streamer, checkpoint=checkpoint,
+                      max_new_tokens=max_new_tokens)
 
 
 def run_inference(image_path: Path, prompt: str, *, result_dir: Path, purpose: str) -> None:

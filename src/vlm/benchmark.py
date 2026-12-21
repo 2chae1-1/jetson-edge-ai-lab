@@ -17,7 +17,8 @@ from time import perf_counter_ns
 
 from common import IMAGE_PATH, PROJECT_ROOT, configure_environment, project_path
 from inference import (
-    initialize_runtime, load_model_and_processor, new_result, read_image, run_request,
+    MAX_IMAGE_TOKENS, MAX_NEW_TOKENS, initialize_runtime, load_model_and_processor,
+    new_result, read_image, run_request,
 )
 from smoke_test import PROMPT
 
@@ -495,7 +496,8 @@ def record_error(result, error):
     result["error"] = str(error)
 
 
-def measure_request(torch, device, model, processor, image, result, *, phases=None, diagnose=False):
+def measure_request(torch, device, model, processor, image, result, *, phases=None, diagnose=False,
+                    prompt=PROMPT, max_image_tokens=MAX_IMAGE_TOKENS, max_new_tokens=MAX_NEW_TOKENS):
     timestamps = result["timestamps_ns"] = {}
     observer = TokenObserver(phases if diagnose else None)
     returned = False
@@ -507,8 +509,9 @@ def measure_request(torch, device, model, processor, image, result, *, phases=No
         else:
             result["cuda_before"] = phases.begin("request_begin")
         with phases.hooks(model) if diagnose else nullcontext():
-            run_request(torch, device, model, processor, image, PROMPT, result, timestamps, observer,
-                        checkpoint=phases.checkpoint if diagnose else None)
+            run_request(torch, device, model, processor, image, prompt, result, timestamps, observer,
+                        checkpoint=phases.checkpoint if diagnose else None,
+                        max_image_tokens=max_image_tokens, max_new_tokens=max_new_tokens)
         returned = True
         if observer.count != result["generated_tokens"]:
             raise RuntimeError("Streamer 관측 토큰 수와 반환된 신규 토큰 수 불일치")
