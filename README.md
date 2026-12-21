@@ -22,7 +22,7 @@ NVIDIA Jetson Orin Nano Super에서 온디바이스 AI 모델을 실행·배포�
 | 03 | Docker GPU Integration | Docker, NVIDIA Container Runtime | Completed | [Docker GPU 연동](docs/docker_basics.md) |
 | 04 | PyTorch & YOLO26n Engineering | PyTorch, CUDA, Benchmark, FP32/TF32 | Completed | [YOLO26n 통합 문서](docs/labs/lab-04-yolo26n/README.md) |
 | 05 | On-Device VLM Deployment | VLM, Vision Encoder, LLM Inference | Completed (05-A~F 완료) | [VLM 배포](docs/labs/lab-05-vlm-deployment/README.md) |
-| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F 측정·분석 완료) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
+| 06 | VLM Optimization | Quantization, Token Compression, KV Cache, TensorRT | In Progress (06-F INT4 비교 완료, 06-G W8A8·32행 패딩 경로 탐색 완료, 06-H 무패딩 M=1 실행·정확성·성능·커널 추적 완료) | [VLM 최적화](docs/labs/lab-06-vlm-optimization/README.md) |
 
 Lab 01~04는 기존 실측 결과를 근거로 완료 상태로 기록한다. Lab 01은 환경 조회, Lab 02는 네이티브 CUDA 정수 덧셈 1,025개 일치, Lab 03은 Docker 컨테이너에서 동일 GPU 연산 성공, Lab 04는 PyTorch·YOLO 추론, 통제 벤치마크와 정밀도 검증까지 완료했다. Lab 03의 실행 스크립트와 Lab 04의 새 환경 설치 스크립트 자체의 실제 실행 검증은 남아 있다.
 
@@ -115,3 +115,9 @@ mAP50-95 차이(TF32 허용 − IEEE)는 **-0.0233332253 percentage points**(퍼
 Lab 05-F의 1차 분석에서는 05-E의 평균 전체 요청 시간 중 Decode 비중 약 93.6%와 전처리·GPU 전송의 작은 비중을 확인했다. 후속 진단에서 이미지 처리, Prefill, Decode의 구간별 시간과 CUDA 메모리 비교 목표를 달성해 전체 Lab 05를 완료했다. Vision 내부 세부 연산 비용, CPU 동기화 비용, GPU 메모리 대역폭, 실제 Swap I/O 및 계측 오버헤드는 미확인이다.
 
 [Lab 06 · VLM Optimization](docs/labs/lab-06-vlm-optimization/README.md)의 06-F에서는 BF16과 전체 `down_proj` INT4(28개) 구성별 Warm-up 1회 및 측정 3회를 완료했다. 모든 요청은 EOS 없이 64토큰 상한에 도달했다. INT4 교체 직후 CUDA Allocated는 4059.46 → 3565.96 MiB로 **493.50 MiB(약 12.16%) 감소**했다. 평균 요청 시간은 7.186 → 7.289초, TTFT는 0.461 → 0.605초, Decode 시간은 6.724 → 6.682초, Decode 처리량은 9.369 → 9.429 tokens/s였다. 요청 지연 개선은 관찰되지 않았으며 약 0.63%의 Decode 처리량 차이로 가속을 확정할 수 없다. 답변 품질 보존과 내부 병목 원인은 미검증이다. 06-F 측정·분석을 완료했고 다른 최적화 및 품질 비교 목표가 남아 Lab 06 전체는 진행 중이다.
+
+06-G의 합성 단일 `down_proj` GPU 재현 실험에서 W8A8·32행 패딩 경로의 CPU 정수 참조 일치 및 BF16 복원을 확인했다. 후속 [전체 경로 단계별 비용 및 버퍼 재사용 진단](docs/labs/lab-06-vlm-optimization/README.md#후속-실험-int8-전체-경로-비용-진단-및-버퍼-재사용)에서는 BF16 0.406840 ms, INT8 행렬곱 단독 0.212270 ms, INT8 전체 경로 0.916550 ms, 버퍼 재사용 전체 경로 0.747171 ms의 중앙값을 관측했다. 재사용으로 INT8 전체 경로 지연이 약 **18.48% 감소**했으나 BF16보다 약 **1.84배** 길었다. 네 입력의 버퍼 재사용 수치 검증은 모두 PASS였으며 기존 경로의 relative L2 error는 약 1.266%였다. 독립 진단에서는 입력 양자화의 시간이 가장 길었으며 해당 측정값은 전체 경로의 시간 기여율로 해석할 수 없다. 이 W8A8·32행 패딩 경로의 탐색을 완료했으며 현재 구현의 전체 모델 적용은 보류했다. 다른 전체 W8A8 경로와 실제 모델의 성능·품질은 미검증이다.
+
+06-H에서는 일반 SSH GPU 실행으로 무패딩 M=1 `cublasGemmEx`의 INT32 정확성(24/24 PASS), cuBLAS API 성공(36/36개), 기본·non-default Stream 및 버퍼 재사용 검증을 완료했다. 후속 일반 SSH 행렬곱 속도 비교도 완료했다. 호스트 포함 중앙값은 BF16 0.33032222 ms, INT8 M32 0.182468215 ms, INT8 M1 0.37279644 ms였다. CUDA Event에서도 M1은 M32보다 약 2.04배 오래 걸렸다. 기존 Nsight Compute 보고서에서 M32와 M1이 서로 다른 커널을 실행했고 M1이 더 느렸음을 확인했다. 프로파일링 시간은 일반 벤치마크 통계와 별도의 진단값이다. Tensor Core 사용 여부와 내부 병목의 인과관계는 미확인이다. [06-H 실험](docs/labs/lab-06-vlm-optimization/README.md#lab-06-h-무패딩-m1-int8-gemm-실행-검증) · [커널 추적 상세](docs/labs/lab-06-vlm-optimization/m1-int8-research.md#06-h-nsight-compute-실제-실행-경로-분석)
+
+이번 INT8 탐색은 해당 구현과 실험 조건에서의 결과로 마무리했다. INT8 전반과 모델의 추가 최적화 가능성은 미확인이다. Lab 06 전체는 진행 중이며 다음 단계는 전체 VLM 성능 개선 후보 선정이다. 구체적인 후보는 아직 미선정이다.
